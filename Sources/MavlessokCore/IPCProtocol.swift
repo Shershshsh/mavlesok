@@ -405,28 +405,25 @@ public struct IPCEnvelope: Codable, Equatable, Sendable {
         return Data((jsonString + "\n").utf8)
     }
 
-    /// Decodes a single NDJSON line from UTF-8 `Data` (accepts at most one trailing `\n` or `\r\n`).
+    /// Decodes a single NDJSON line from UTF-8 `Data` (accepts at most one trailing `\r\n`, `\n`, or `\r`; rejects embedded newlines).
     public static func decodeNDJSONLine(_ data: Data) throws -> IPCEnvelope {
-        guard let string = String(data: data, encoding: .utf8) else {
+        var slice = data[...]
+        if slice.suffix(2).elementsEqual([0x0D, 0x0A]) {
+            slice = slice.dropLast(2)
+        } else if let last = slice.last, last == 0x0A || last == 0x0D {
+            slice = slice.dropLast()
+        }
+
+        guard !slice.isEmpty,
+              !slice.contains(0x0A),
+              !slice.contains(0x0D)
+        else {
             throw IPCProtocolError.invalidFrame
         }
-        return try decodeNDJSONLine(string)
-    }
 
-    /// Decodes a single NDJSON line from a `String` (accepts at most one trailing `\n` or `\r\n`, rejects embedded newlines).
-    public static func decodeNDJSONLine(_ line: String) throws -> IPCEnvelope {
-        var trimmed = line
-        if trimmed.hasSuffix("\r\n") {
-            trimmed.removeLast(2)
-        } else if trimmed.hasSuffix("\n") || trimmed.hasSuffix("\r") {
-            trimmed.removeLast()
-        }
-
-        guard !trimmed.isEmpty,
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r"),
-              !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let data = trimmed.data(using: .utf8)
+        let frameData = Data(slice)
+        guard let utf8String = String(data: frameData, encoding: .utf8),
+              !utf8String.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             throw IPCProtocolError.invalidFrame
         }
@@ -434,9 +431,14 @@ public struct IPCEnvelope: Codable, Equatable, Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
-            return try decoder.decode(IPCEnvelope.self, from: data)
+            return try decoder.decode(IPCEnvelope.self, from: frameData)
         } catch {
             throw IPCProtocolError.invalidFrame
         }
+    }
+
+    /// Decodes a single NDJSON line from a `String` (accepts at most one trailing `\r\n`, `\n`, or `\r`; rejects embedded newlines).
+    public static func decodeNDJSONLine(_ line: String) throws -> IPCEnvelope {
+        try decodeNDJSONLine(Data(line.utf8))
     }
 }

@@ -298,6 +298,43 @@ struct DiagnosticAndIPCTests {
         }
     }
 
+    @Test("CRLF framing decodes valid CRLF lines and rejects empty or embedded CRLF without crashing")
+    func crlfFramingAndEmbeddedRejection() throws {
+        let statusEnvelope = IPCEnvelope(id: 2, message: .status)
+        let crlfString = #"{"id":2,"type":"status"}"# + "\r\n"
+        #expect(try IPCEnvelope.decodeNDJSONLine(crlfString) == statusEnvelope)
+        #expect(try IPCEnvelope.decodeNDJSONLine(Data(crlfString.utf8)) == statusEnvelope)
+
+        let crString = #"{"id":2,"type":"status"}"# + "\r"
+        #expect(try IPCEnvelope.decodeNDJSONLine(crString) == statusEnvelope)
+        #expect(try IPCEnvelope.decodeNDJSONLine(Data(crString.utf8)) == statusEnvelope)
+
+        let escapedCRLFEnvelope = IPCEnvelope(id: 3, message: .sessionMessage("Line 1\r\nLine 2"))
+        let escapedCRLFLine = try escapedCRLFEnvelope.encodeJSONString() + "\r\n"
+        #expect(try IPCEnvelope.decodeNDJSONLine(escapedCRLFLine) == escapedCRLFEnvelope)
+        #expect(try IPCEnvelope.decodeNDJSONLine(Data(escapedCRLFLine.utf8)) == escapedCRLFEnvelope)
+
+        let rejectedCRLFInputs = [
+            "\r\n",
+            "\r",
+            "\n",
+            "   \r\n",
+            "{\"id\":1,\r\n\"type\":\"status\"}",
+            "{\"id\":1,\r\n\"type\":\"status\"}\r\n",
+            "{\"id\":1,\"type\":\"status\"}\r\n{\"id\":2,\"type\":\"status\"}",
+            "{\"id\":1,\"type\":\"status\"}\r\n\r\n",
+        ]
+
+        for bad in rejectedCRLFInputs {
+            #expect(throws: IPCProtocolError.invalidFrame) {
+                _ = try IPCEnvelope.decodeNDJSONLine(bad)
+            }
+            #expect(throws: IPCProtocolError.invalidFrame) {
+                _ = try IPCEnvelope.decodeNDJSONLine(Data(bad.utf8))
+            }
+        }
+    }
+
     @Test("Enum raw values match specification")
     func enumRawValuesMatchSpecification() {
         #expect(CoreKind.singBox.rawValue == "sing-box")
