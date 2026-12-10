@@ -673,4 +673,36 @@ struct ProfileParserTests {
         #expect(redecoded == extra)
         #expect(JSONSerialization.isValidJSONObject(extra.mapValues(\.foundationObject)))
     }
+
+    @Test("25. Unbracketed IPv6 emits .invalidHost and extractDisplayHost validates authority & ports without query percent-decoding")
+    func test_unbracketed_ipv6_and_display_host_authority_validation() throws {
+        // Unbracketed IPv6 (including hex-leading like fe80::1 / fc00::1:443 and full 8-group) must emit .invalidHost, not .invalidPort.
+        #expect(throws: ProfileParseError.invalidHost("fe80::1")) {
+            try ProfileParser.parse("hy2://pass@fe80::1")
+        }
+        #expect(throws: ProfileParseError.invalidHost("2001:db8::1")) {
+            try ProfileParser.parse("hy2://pass@2001:db8::1")
+        }
+        #expect(throws: ProfileParseError.invalidHost("fc00::1:443")) {
+            try ProfileParser.parse("vless://\(validUUID)@fc00::1:443?type=tcp&security=tls")
+        }
+        #expect(throws: ProfileParseError.invalidHost("2001:db8:0:0:0:0:0:1")) {
+            try ProfileParser.parse("hy2://pass@2001:db8:0:0:0:0:0:1")
+        }
+
+        // extractDisplayHost rejects unbracketed IPv6 and invalid port tokens.
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@fe80::1") == nil)
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@fc00::1:443") == nil)
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@2001:db8::1") == nil)
+        #expect(ProfileParser.extractDisplayHost("vless://\(validUUID)@example.com:notaport") == nil)
+        #expect(ProfileParser.extractDisplayHost("vless://\(validUUID)@example.com:0") == nil)
+        #expect(ProfileParser.extractDisplayHost("vless://\(validUUID)@example.com:443,20000-30000") == nil)
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@1.2.3.4:443,0") == nil)
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@1.2.3.4:notaport") == nil)
+
+        // extractDisplayHost parses authority only (does not fail on unrelated query percent-decoding) and formats bracketed IPv6.
+        #expect(ProfileParser.extractDisplayHost("vless://\(validUUID)@example.com:443?bad=%FF") == "example.com")
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@[fe80::1]:443,20000-20100") == "[fe80::1]")
+        #expect(ProfileParser.extractDisplayHost("hy2://pass@1.2.3.4:443,20000-30000") == "1.2.3.4")
+    }
 }

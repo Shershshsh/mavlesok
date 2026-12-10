@@ -363,10 +363,22 @@ public enum ProfileParser: Sendable {
         guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else {
             return nil
         }
-        guard let components = try? splitURLComponents(trimmed) else {
+        guard let authority = try? splitAuthorityComponents(trimmed) else {
             return nil
         }
-        return components.host.contains(":") ? "[\(components.host)]" : components.host
+        if let rawPortSpec = authority.rawPortSpec {
+            switch authority.scheme {
+            case "hy2", "hysteria2":
+                guard (try? parseHysteria2AuthorityPorts(rawPortSpec)) != nil else {
+                    return nil
+                }
+            default:
+                guard (try? parseSinglePort(rawPortSpec)) != nil else {
+                    return nil
+                }
+            }
+        }
+        return authority.host.contains(":") ? "[\(authority.host)]" : authority.host
     }
 
     /// Extracts and URL-decodes the `#remark` fragment, returning `nil` if absent, empty, or malformed.
@@ -712,6 +724,16 @@ public enum ProfileParser: Sendable {
 
     // MARK: - URL Splitting & Port Hopping Normalization
 
+    private struct AuthorityComponents {
+        let scheme: String
+        let rawUsername: String?
+        let rawPassword: String?
+        let host: String
+        let rawPortSpec: String?
+        let rawQuery: String?
+        let rawFragment: String?
+    }
+
     private struct RawURLComponents {
         let scheme: String
         let rawUsername: String?
@@ -771,6 +793,21 @@ public enum ProfileParser: Sendable {
     }
 
     private static func splitURLComponents(_ url: String) throws -> RawURLComponents {
+        let authority = try splitAuthorityComponents(url)
+        let query = try QueryMap(rawQuery: authority.rawQuery)
+
+        return RawURLComponents(
+            scheme: authority.scheme,
+            rawUsername: authority.rawUsername,
+            rawPassword: authority.rawPassword,
+            host: authority.host,
+            rawPortSpec: authority.rawPortSpec,
+            query: query,
+            rawFragment: authority.rawFragment
+        )
+    }
+
+    private static func splitAuthorityComponents(_ url: String) throws -> AuthorityComponents {
         let beforeFragment: String
         let rawFragment: String?
         if let hashIndex = url.firstIndex(of: "#") {
@@ -827,15 +864,14 @@ public enum ProfileParser: Sendable {
         }
 
         let (host, rawPortSpec) = try splitAndValidateHostPort(hostPort)
-        let query = try QueryMap(rawQuery: rawQuery)
 
-        return RawURLComponents(
+        return AuthorityComponents(
             scheme: scheme,
             rawUsername: rawUsername,
             rawPassword: rawPassword,
             host: host,
             rawPortSpec: rawPortSpec,
-            query: query,
+            rawQuery: rawQuery,
             rawFragment: rawFragment
         )
     }
@@ -869,6 +905,9 @@ public enum ProfileParser: Sendable {
         }
 
         guard !hostPort.contains("["), !hostPort.contains("]") else {
+            throw ProfileParseError.invalidHost(hostPort)
+        }
+        guard !hostPort.contains("::"), hostPort.filter({ $0 == ":" }).count <= 1 else {
             throw ProfileParseError.invalidHost(hostPort)
         }
 
