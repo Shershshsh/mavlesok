@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.cores/
+.superpowers/
+.worktrees/
+build/
+*.xcodeproj
+*.xcworkspace
+*.dmg
+DerivedData/
