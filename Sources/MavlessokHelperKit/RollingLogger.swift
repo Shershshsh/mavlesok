@@ -79,6 +79,16 @@ public actor RollingLogger {
         activeFileURL
     }
 
+    /// Exposes the underlying file descriptor for unit tests verifying `O_CLOEXEC` and fd recovery.
+    internal var currentFileDescriptorForTesting: Int32 {
+        fileDescriptor
+    }
+
+    /// Exposes `currentBytes` for unit tests verifying accurate write accounting.
+    internal var currentBytesForTesting: UInt64 {
+        currentBytes
+    }
+
     /// Appends a formatted log entry. `.debug` messages are ignored unless `isDebugEnabled` is `true`.
     public func log(level: LogLevel, message: String) {
         if level == .debug && !isDebugEnabled {
@@ -120,11 +130,18 @@ public actor RollingLogger {
         if fileDescriptor < 0 {
             try? FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
             fileDescriptor = Self.openAppendDescriptor(at: activeFileURL)
+            if fileDescriptor >= 0 {
+                currentBytes = Self.fileSize(of: fileDescriptor)
+            }
         }
         guard fileDescriptor >= 0 else { return }
 
-        Self.writeAll(data, to: fileDescriptor)
-        currentBytes += UInt64(data.count)
+        let result = Self.writeAll(data, to: fileDescriptor)
+        currentBytes += UInt64(result.bytesWritten)
+        if result.failed {
+            _ = Darwin.close(fileDescriptor)
+            fileDescriptor = -1
+        }
     }
 
     private func rotateActiveFile() {
@@ -135,10 +152,14 @@ public actor RollingLogger {
         currentBytes = 0
 
         if isDebugEnabled {
+            Self.pruneDebugLogs(
+                in: logsDirectory,
+                prefix: prefix,
+                keepingAtMost: max(0, maxDebugFiles - 1)
+            )
             let nextURL = Self.makeUniqueDebugFileURL(in: logsDirectory, prefix: prefix)
             activeFileURL = nextURL
             fileDescriptor = Self.openAppendDescriptor(at: nextURL)
-            Self.pruneDebugLogs(in: logsDirectory, prefix: prefix, keepingAtMost: maxDebugFiles)
         } else {
             let latestURL = Self.latestFileURL(in: logsDirectory, prefix: prefix)
             let backupURL = Self.latestBackupFileURL(in: logsDirectory, prefix: prefix)
@@ -168,21 +189,33 @@ public actor RollingLogger {
     }
 
     private static func openAppendDescriptor(at url: URL) -> Int32 {
-        Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
     }
 
-    private static func writeAll(_ data: Data, to fd: Int32) {
+    private static func fileSize(of fd: Int32) -> UInt64 {
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, st.st_size > 0 else {
+            return 0
+        }
+        return UInt64(st.st_size)
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) -> (bytesWritten: Int, failed: Bool) {
         data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
+            guard let base = rawBuffer.baseAddress else { return (0, false) }
             var offset = 0
             while offset < rawBuffer.count {
                 let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
                 if written < 0 {
                     if errno == EINTR { continue }
-                    return
+                    return (offset, true)
+                }
+                if written == 0 {
+                    return (offset, true)
                 }
                 offset += written
             }
+            return (offset, false)
         }
     }
 

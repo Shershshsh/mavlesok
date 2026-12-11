@@ -1,6 +1,7 @@
+import Darwin
 import Foundation
 import MavlessokCore
-import MavlessokHelperKit
+@testable import MavlessokHelperKit
 import Testing
 
 @Suite("RollingLogger")
@@ -173,5 +174,111 @@ struct RollingLoggerTests {
             .map { try String(contentsOf: $0, encoding: .utf8) }
             .joined(separator: "\n")
         #expect(combined.contains("[session=7 sing-box] line-10-"))
+    }
+
+    @Test("sets O_CLOEXEC on initial and rotated log descriptors in normal and debug modes")
+    func setsCloseOnExecOnOpenLogDescriptors() async throws {
+        let normalDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: normalDir) }
+
+        let normalLogger = RollingLogger(logsDirectory: normalDir, maxBytes: 120)
+        let initialNormalFD = await normalLogger.currentFileDescriptorForTesting
+        #expect(initialNormalFD >= 0)
+        #expect((Darwin.fcntl(initialNormalFD, F_GETFD) & FD_CLOEXEC) != 0)
+
+        let payload = String(repeating: "a", count: 90)
+        await normalLogger.log(level: .info, message: "first-\(payload)")
+        await normalLogger.log(level: .info, message: "second-\(payload)")
+
+        let rotatedNormalFD = await normalLogger.currentFileDescriptorForTesting
+        #expect(rotatedNormalFD >= 0)
+        #expect((Darwin.fcntl(rotatedNormalFD, F_GETFD) & FD_CLOEXEC) != 0)
+
+        let debugDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: debugDir) }
+        try RollingLogger.setDebugMarker(enabled: true, in: debugDir)
+
+        let debugLogger = RollingLogger(logsDirectory: debugDir, maxBytes: 120, maxDebugFiles: 3)
+        let initialDebugFD = await debugLogger.currentFileDescriptorForTesting
+        #expect(initialDebugFD >= 0)
+        #expect((Darwin.fcntl(initialDebugFD, F_GETFD) & FD_CLOEXEC) != 0)
+
+        await debugLogger.log(level: .debug, message: "d1-\(payload)")
+        await debugLogger.log(level: .debug, message: "d2-\(payload)")
+
+        let rotatedDebugFD = await debugLogger.currentFileDescriptorForTesting
+        #expect(rotatedDebugFD >= 0)
+        #expect((Darwin.fcntl(rotatedDebugFD, F_GETFD) & FD_CLOEXEC) != 0)
+    }
+
+    @Test("resets invalid file descriptor on write failure without corrupting byte accounting and recovers")
+    func recoversFromBrokenFileDescriptorWithoutCorruptingByteCount() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logger = RollingLogger(logsDirectory: dir, maxBytes: 4096)
+        await logger.log(level: .info, message: "first-valid-line")
+
+        let latestURL = dir.appendingPathComponent("mavlessok-helper_latest.log")
+        let bytesAfterFirst = await logger.currentBytesForTesting
+        let diskBytesAfterFirst = try FileManager.default.attributesOfItem(atPath: latestURL.path)[.size] as? UInt64 ?? 0
+        #expect(bytesAfterFirst == diskBytesAfterFirst)
+        #expect(bytesAfterFirst > 0)
+
+        // Close fd underneath the logger to induce EBADF on the next write.
+        let fd = await logger.currentFileDescriptorForTesting
+        #expect(fd >= 0)
+        #expect(Darwin.close(fd) == 0)
+
+        await logger.log(level: .info, message: "dropped-during-ebadf")
+        #expect(await logger.currentFileDescriptorForTesting == -1)
+        #expect(await logger.currentBytesForTesting == bytesAfterFirst)
+
+        // Next write must reopen the log file, append cleanly, and sync byte accounting.
+        await logger.log(level: .info, message: "recovered-line")
+        #expect(await logger.currentFileDescriptorForTesting >= 0)
+
+        let finalDiskBytes = try FileManager.default.attributesOfItem(atPath: latestURL.path)[.size] as? UInt64 ?? 0
+        #expect(await logger.currentBytesForTesting == finalDiskBytes)
+
+        let text = try String(contentsOf: latestURL, encoding: .utf8)
+        #expect(text.contains("first-valid-line"))
+        #expect(!text.contains("dropped-during-ebadf"))
+        #expect(text.contains("recovered-line"))
+    }
+
+    @Test("preserves newly opened active debug file during rotation even when future-mtime debug files exist")
+    func preservesNewlyOpenedActiveDebugFileWhenFutureMtimeFilesExist() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try RollingLogger.setDebugMarker(enabled: true, in: dir)
+
+        let future1 = dir.appendingPathComponent("mavlessok-helper_debug_20990101_000001_000.log")
+        let future2 = dir.appendingPathComponent("mavlessok-helper_debug_20990101_000002_000.log")
+        try Data("future-1\n".utf8).write(to: future1)
+        try Data("future-2\n".utf8).write(to: future2)
+        let futureDate1 = Date().addingTimeInterval(3600)
+        let futureDate2 = Date().addingTimeInterval(7200)
+        try FileManager.default.setAttributes([.modificationDate: futureDate1], ofItemAtPath: future1.path)
+        try FileManager.default.setAttributes([.modificationDate: futureDate2], ofItemAtPath: future2.path)
+
+        let logger = RollingLogger(logsDirectory: dir, maxBytes: 180, maxDebugFiles: 3)
+
+        let payload = String(repeating: "f", count: 120)
+        for index in 1...4 {
+            await logger.logCoreLine(sessionID: 9, core: .xray, line: "rotate-\(index)-\(payload)")
+            let activeURL = await logger.currentLogFileURL
+            #expect(FileManager.default.fileExists(atPath: activeURL.path))
+        }
+
+        let activeURL = await logger.currentLogFileURL
+        #expect(FileManager.default.fileExists(atPath: activeURL.path))
+        let activeText = try String(contentsOf: activeURL, encoding: .utf8)
+        #expect(activeText.contains("[session=9 xray] rotate-4-"))
+
+        let debugFiles = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("mavlessok-helper_debug_") && $0.pathExtension == "log" }
+        #expect(debugFiles.count == 3)
     }
 }
