@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// Validation, normalization, and rule-set registry errors emitted by `RoutingRules` components.
@@ -478,7 +477,7 @@ public final class RoutingRulesStore: Sendable {
             let decoded = try JSONDecoder().decode(RoutingRules.self, from: data)
             return try decoded.validated()
         } catch {
-            try? Self.writeAtomically(data, to: Self.backupURL(for: fileURL))
+            try? AtomicFileWriter.writeAtomically(data, to: Self.backupURL(for: fileURL))
             return .default
         }
     }
@@ -493,78 +492,11 @@ public final class RoutingRulesStore: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(validated)
 
-        try Self.writeAtomically(data, to: fileURL) {
+        try AtomicFileWriter.writeAtomically(data, to: fileURL) {
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 let previousData = try Data(contentsOf: fileURL)
-                try Self.writeAtomically(previousData, to: Self.backupURL(for: fileURL))
+                try AtomicFileWriter.writeAtomically(previousData, to: Self.backupURL(for: fileURL))
             }
         }
-    }
-
-    private static func writeAtomically(
-        _ data: Data,
-        to destinationURL: URL,
-        beforeRename: (() throws -> Void)? = nil
-    ) throws {
-        let tempURL = try writeTempFile(data: data, nextTo: destinationURL)
-        var renamed = false
-        defer {
-            if !renamed {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-        try beforeRename?()
-        if Darwin.rename(tempURL.path, destinationURL.path) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        renamed = true
-    }
-
-    private static func writeTempFile(data: Data, nextTo destinationURL: URL) throws -> URL {
-        let directoryURL = destinationURL.deletingLastPathComponent()
-        let tempURL = directoryURL.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
-        var isClosed = false
-        var completed = false
-        defer {
-            if !isClosed {
-                _ = Darwin.close(fd)
-            }
-            if !completed {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        try data.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            var totalWritten = 0
-            while totalWritten < rawBuffer.count {
-                let remaining = rawBuffer.count - totalWritten
-                let written = Darwin.write(fd, baseAddress.advanced(by: totalWritten), remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                totalWritten += written
-            }
-        }
-
-        if Darwin.fsync(fd) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        // Best-effort APFS drive cache flush in addition to POSIX fsync.
-        _ = Darwin.fcntl(fd, F_FULLFSYNC)
-
-        isClosed = true
-        if Darwin.close(fd) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
-        completed = true
-        return tempURL
     }
 }

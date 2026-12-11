@@ -14,7 +14,10 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "MavlessokCore"
+            name: "MavlessokCore",
+            resources: [
+                .process("Resources")
+            ]
         ),
         .testTarget(
             name: "MavlessokCoreTests",
