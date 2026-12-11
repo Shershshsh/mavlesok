@@ -225,10 +225,18 @@ struct RollingLoggerTests {
         #expect(bytesAfterFirst == diskBytesAfterFirst)
         #expect(bytesAfterFirst > 0)
 
-        // Close fd underneath the logger to induce EBADF on the next write.
+        // Redirect fd to a read-only /dev/null descriptor via dup2 so write fails with EBADF
+        // while keeping the fd slot reserved against concurrent-test reuse.
         let fd = await logger.currentFileDescriptorForTesting
         #expect(fd >= 0)
-        #expect(Darwin.close(fd) == 0)
+        let devNullFD = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+        #expect(devNullFD >= 0)
+        defer {
+            if devNullFD >= 0 && devNullFD != fd {
+                _ = Darwin.close(devNullFD)
+            }
+        }
+        #expect(Darwin.dup2(devNullFD, fd) == fd)
 
         await logger.log(level: .info, message: "dropped-during-ebadf")
         #expect(await logger.currentFileDescriptorForTesting == -1)
