@@ -414,6 +414,27 @@ public actor SessionActor {
     }
 
     public func connect(url: String, rules: RoutingRules, dataDir: URL, replace: Bool = false) async -> IPCCommandResult {
+        guard !isShutDown else {
+            return IPCCommandResult(ok: false, status: status, message: "Helper is shutting down.")
+        }
+
+        if operational {
+            if !replace {
+                return IPCCommandResult(ok: false, status: status, message: "Session is already active.")
+            }
+
+            do {
+                let validated = try rules.validated()
+                _ = try ProfileParser.parse(url)
+                if activeURL == url && activeRules == validated && activeDataDir == dataDir && status.phase == .ready {
+                    cancelPendingRulesState()
+                    return IPCCommandResult(ok: true, status: status, message: nil)
+                }
+            } catch {
+                return IPCCommandResult(ok: false, status: status, message: error.localizedDescription)
+            }
+        }
+
         let attemptEpoch: UInt64
         if replace {
             attemptEpoch = bumpEpochAndCancelProbe()
@@ -485,13 +506,32 @@ public actor SessionActor {
             value &+= 1
             return value
         }
+        cancelInFlightProbeTask()
+        return nextEpoch
+    }
+
+    private nonisolated func compareAndBumpEpochAndCancelProbe(expectedEpoch: UInt64) -> UInt64? {
+        let nextEpoch: UInt64? = epochLock.withLock { value in
+            guard value == expectedEpoch else {
+                return nil
+            }
+            value &+= 1
+            return value
+        }
+        guard let nextEpoch else {
+            return nil
+        }
+        cancelInFlightProbeTask()
+        return nextEpoch
+    }
+
+    private nonisolated func cancelInFlightProbeTask() {
         let probeTask = activeProbeTaskLock.withLock { current -> Task<Data, Error>? in
             let task = current
             current = nil
             return task
         }
         probeTask?.cancel()
-        return nextEpoch
     }
 
     private func enqueue<T: Sendable>(
@@ -531,8 +571,17 @@ public actor SessionActor {
                 return IPCCommandResult(ok: false, status: status, message: "Session is already active.")
             }
 
-            let validated = (try? rules.validated()) ?? rules
+            let validated: RoutingRules
+            do {
+                validated = try rules.validated()
+                _ = try ProfileParser.parse(url)
+            } catch {
+                restartTickLoopForCurrentEpoch()
+                return IPCCommandResult(ok: false, status: status, message: error.localizedDescription)
+            }
+
             if activeURL == url && activeRules == validated && activeDataDir == dataDir && status.phase == .ready {
+                cancelPendingRulesState()
                 restartTickLoopForCurrentEpoch()
                 return IPCCommandResult(ok: true, status: status, message: nil)
             }
@@ -702,8 +751,13 @@ public actor SessionActor {
         cancelPendingRulesState()
 
         if !operational && activeCore == nil && !appliedDNS {
-            if lastEpochCancelledLaunch == stopEpoch && status.phase == .disconnected && status.stage == .cancelled {
-                return IPCCommandResult(ok: true, status: status, message: nil)
+            if lastEpochCancelledLaunch == stopEpoch {
+                if status.phase == .failed {
+                    return IPCCommandResult(ok: false, status: status, message: status.detail)
+                }
+                if status.phase == .disconnected && status.stage == .cancelled {
+                    return IPCCommandResult(ok: true, status: status, message: nil)
+                }
             }
             if status.phase != .disconnected {
                 let targetSessionID = status.sessionID
@@ -1034,7 +1088,7 @@ public actor SessionActor {
             lastTickDate = currentNow
             probeAt = currentNow
 
-            startTimersForActiveSession(sessionID: sessionID)
+            startTimersForActiveSession(sessionID: sessionID, sessionEpoch: attemptEpoch)
 
             // Run initial active DnsProbe before publishing Ready / verified_dns.
             await runProbeEvaluation(
@@ -1050,7 +1104,11 @@ public actor SessionActor {
 
             guard isEpochCurrent(attemptEpoch) else {
                 // Roll back the just-started operational session due to cancellation during initial probe.
-                _ = await performCleanup(origin: .internalRestart)
+                cancelPendingRulesState()
+                if let cleanupError = await performCleanup(origin: .internalRestart) {
+                    lastEpochCancelledLaunch = currentEpoch()
+                    return IPCCommandResult(ok: false, status: status, message: cleanupError)
+                }
                 return cancelledLaunchResult(sessionID: sessionID)
             }
 
@@ -1062,12 +1120,16 @@ public actor SessionActor {
             lastTickDate = configuration.now()
             return IPCCommandResult(ok: true, status: status, message: nil)
         } catch SessionLifecycleError.cancelled {
-            await rollbackFailedAttempt(&attemptOutcome)
+            if let rollbackError = await rollbackFailedAttempt(&attemptOutcome) {
+                lastEpochCancelledLaunch = currentEpoch()
+                publishStatus(sessionID: sessionID, phase: .failed, stage: .cleanup, detail: rollbackError)
+                return IPCCommandResult(ok: false, status: status, message: rollbackError)
+            }
             return cancelledLaunchResult(sessionID: sessionID)
         } catch {
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] launch failed: \(detail)")
-            await rollbackFailedAttempt(&attemptOutcome)
+            _ = await rollbackFailedAttempt(&attemptOutcome)
             let failureStage: SessionStage = (error is ConfigBuilderError || error is PortAllocationError)
                 ? .configuration
                 : tunStage
@@ -1131,25 +1193,31 @@ public actor SessionActor {
         }
     }
 
-    private func rollbackFailedAttempt(_ outcome: inout LaunchAttemptOutcome) async {
+    @discardableResult
+    private func rollbackFailedAttempt(_ outcome: inout LaunchAttemptOutcome) async -> String? {
+        var errors: [String] = []
         if let core = outcome.core {
             await core.stop()
             outcome.core = nil
         }
         if let tunName = outcome.tunName {
-            _ = await waitUntilUtunRemoved(tunName)
+            let removed = await waitUntilUtunRemoved(tunName)
+            if !removed {
+                errors.append("TUN interface '\(tunName)' remained active after core termination.")
+            }
+            outcome.tunName = nil
         }
         if outcome.appliedDNS {
             do {
                 try await network.restoreDNSFromJournal()
             } catch {
-                await logger.log(
-                    level: .error,
-                    message: "Rollback DNS restore failed after aborted launch: \(error.localizedDescription)"
-                )
+                let message = "Rollback DNS restore failed after aborted launch: \(error.localizedDescription)"
+                await logger.log(level: .error, message: message)
+                errors.append(message)
             }
             outcome.appliedDNS = false
         }
+        return errors.isEmpty ? nil : errors.joined(separator: "; ")
     }
 
     // MARK: - Cleanup
@@ -1274,7 +1342,7 @@ public actor SessionActor {
 
     // MARK: - Tick Loop, DnsProbe & Auto-Recovery
 
-    private func startTimersForActiveSession(sessionID: UInt64) {
+    private func startTimersForActiveSession(sessionID: UInt64, sessionEpoch: UInt64) {
         stopTimersForActiveSession()
         restartTickLoopForCurrentEpoch()
 
@@ -1285,7 +1353,11 @@ public actor SessionActor {
             autoStopTask = Task { [weak self] in
                 try? await Task.sleep(for: sleepDuration)
                 guard !Task.isCancelled, let self else { return }
-                await self.handleAutoStopTimer(generation: targetAutoGen, sessionID: sessionID)
+                await self.handleAutoStopTimer(
+                    generation: targetAutoGen,
+                    sessionID: sessionID,
+                    expectedEpoch: sessionEpoch
+                )
             }
         }
     }
@@ -1321,15 +1393,25 @@ public actor SessionActor {
         }
     }
 
-    private func handleAutoStopTimer(generation: UInt64, sessionID: UInt64) async {
-        guard !isShutDown, operational, autoStopGeneration == generation, activeSessionID == sessionID else {
+    private func handleAutoStopTimer(generation: UInt64, sessionID: UInt64, expectedEpoch: UInt64) async {
+        // Check actor state and CAS-bump epoch without any intermediate `await` so a queued
+        // `connect(replace: true)` can never be cancelled by an expiring timer from the prior session.
+        guard !isShutDown,
+              operational,
+              autoStopGeneration == generation,
+              activeSessionID == sessionID,
+              let stopEpoch = compareAndBumpEpochAndCancelProbe(expectedEpoch: expectedEpoch)
+        else {
             return
         }
-        await logger.log(
-            level: .info,
-            message: "[session=\(sessionID)] auto-stop timer elapsed; disconnecting cleanly"
-        )
-        _ = await disconnect()
+
+        _ = await enqueue { [self] in
+            await self.logger.log(
+                level: .info,
+                message: "[session=\(sessionID)] auto-stop timer elapsed; disconnecting cleanly"
+            )
+            return await self.performDisconnect(stopEpoch: stopEpoch)
+        }
     }
 
     private func performTick(generation: UInt64, expectedEpoch: UInt64) async {

@@ -199,6 +199,9 @@ private final class MockPortAllocator: PortAllocating, @unchecked Sendable {
 private actor MockRuleSetManager: RuleSetManaging {
     private var availableTags: Set<String>
     private var downloadContinuations: [CheckedContinuation<[String: Result<URL, Error>], Never>] = []
+    private var resolveGate: CheckedContinuation<Void, Never>?
+    private var pauseNextResolve = false
+    private(set) var resolveStartedCount = 0
     private(set) var downloadInvocations: [[String]] = []
     var autoCompleteDownloads = false
 
@@ -212,7 +215,23 @@ private actor MockRuleSetManager: RuleSetManaging {
         }
     }
 
+    func pauseNextResolveCall() {
+        pauseNextResolve = true
+    }
+
+    func resumePausedResolve() {
+        resolveGate?.resume()
+        resolveGate = nil
+    }
+
     func resolveRuleSets(rules: RoutingRules, dataDir: URL, now: Date) async -> RuleSetResolution {
+        if pauseNextResolve {
+            pauseNextResolve = false
+            resolveStartedCount += 1
+            await withCheckedContinuation { continuation in
+                resolveGate = continuation
+            }
+        }
         let adsTag = RuleSetManager.adsRuleSetTag
         var requiredTags: [String] = []
         var optionalTags: [String] = [adsTag]
@@ -719,15 +738,29 @@ struct SessionActorTests {
 
         // Failure #2 -> triggers 1 recovery_restart (startCount becomes 2; initial probe also fails)
         clock.advance(by: 3.0)
-        let restarted = await waitUntil { startCount.withLock { $0 } == 2 }
-        #expect(restarted)
+        let restartSettled = await waitUntil {
+            let startedSecond = startCount.withLock { $0 } == 2
+            let status = await session.currentStatus()
+            let events = await session.diagnostics(appVersion: "1.0.0").events
+            let expectedNext = clock.now.addingTimeInterval(10.0)
+            let nextProbeAt = await session.nextProbeDateForTesting
+            return startedSecond
+                && status.phase == .degraded
+                && status.stage == .dnsProbe
+                && events.contains { $0.kind == "recovery_restart" }
+                && abs(nextProbeAt.timeIntervalSince(expectedNext)) < 0.001
+        }
+        #expect(restartSettled)
 
         // Subsequent 2 failures must NOT trigger a second recovery_restart; stays degraded/dns_probe
         let countBeforeExtraFailures = await probe.queryCount()
-        clock.advance(by: 3.0)
-        _ = await waitUntil { await probe.queryCount() >= countBeforeExtraFailures + 1 }
         clock.advance(by: 10.0)
-        _ = await waitUntil { await probe.queryCount() >= countBeforeExtraFailures + 2 }
+        let extraFailure1 = await waitUntil { await probe.queryCount() == countBeforeExtraFailures + 1 }
+        #expect(extraFailure1)
+
+        clock.advance(by: 10.0)
+        let extraFailure2 = await waitUntil { await probe.queryCount() == countBeforeExtraFailures + 2 }
+        #expect(extraFailure2)
 
         try await Task.sleep(for: .milliseconds(80))
         #expect(startCount.withLock { $0 } == 2)
@@ -1634,6 +1667,268 @@ struct SessionActorTests {
             await probe.queryCount() > probesBeforeAdvance
         }
         #expect(tickStillAlive)
+
+        await session.shutdown()
+    }
+
+    // MARK: - 9. Round 1 Fix Regression Tests
+
+    @Test("initial-probe cancellation surfaces teardown failure on both connect and disconnect without overwriting status")
+    func initialProbeCancellationSurfacesTeardownFailure() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        // utun99 appears and stays active even after core stops, causing teardown failure while DNS restores cleanly.
+        await network.setUtunExists(true)
+        let probeStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let probe = MockDnsProbeTransport { _, _, _ in
+            probeStarted.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(10))
+            return Data()
+        }
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let coreFactory = makeShellCoreFactory(
+            scripts: { _, _, _ in
+                """
+                trap 'kill $child 2>/dev/null; exit 0' TERM
+                printf '+0400 2026-12-11 00:33:24 INFO sing-box started (0.01s)\\n' >&2
+                sleep 30 &
+                child=$!
+                wait $child
+                """
+            }
+        )
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(15),
+            tickInterval: .milliseconds(40),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: coreFactory
+        )
+
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+
+        let reachedInitialProbe = await waitUntil {
+            probeStarted.withLock { $0 }
+        }
+        #expect(reachedInitialProbe)
+
+        let disconnectResult = await session.disconnect()
+        let connectResult = await connectTask.value
+
+        #expect(!connectResult.ok)
+        #expect(connectResult.status.phase == .failed)
+        #expect(connectResult.status.stage == .cleanup)
+        #expect(connectResult.message?.contains("utun99") == true)
+
+        #expect(!disconnectResult.ok)
+        #expect(disconnectResult.status.phase == .failed)
+        #expect(disconnectResult.status.stage == .cleanup)
+        #expect(disconnectResult.message?.contains("utun99") == true)
+
+        let currentStatus = await session.currentStatus()
+        #expect(currentStatus.phase == .failed)
+        #expect(currentStatus.stage == .cleanup)
+
+        await network.setUtunExists(false)
+        await session.shutdown()
+    }
+
+    @Test("auto-stop timer from prior session does not cancel concurrent connect(replace: true)")
+    func autoStopTimerDoesNotCancelConcurrentReplace() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let ruleSets = MockRuleSetManager()
+        let latestCoreLock = OSAllocatedUnfairLock<(any CoreProcessProtocol)?>(initialState: nil)
+        await bindUtunLifetime(network: network, to: latestCoreLock)
+
+        let coreFactory = makeShellCoreFactory(
+            scripts: { _, core, _ in
+                if core == .singBox {
+                    return """
+                    trap 'kill $child 2>/dev/null; exit 0' TERM
+                    printf '+0400 2026-12-11 00:33:24 INFO sing-box started (0.01s)\\n' >&2
+                    sleep 30 &
+                    child=$!
+                    wait $child
+                    """
+                }
+                return """
+                trap 'kill $child 2>/dev/null; exit 0' TERM
+                printf '[Warning] core: Xray 26.11.9 started\\n'
+                sleep 30 &
+                child=$!
+                wait $child
+                """
+            },
+            latestCoreLock: latestCoreLock
+        )
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(15),
+            tickInterval: .milliseconds(30),
+            autoStopSeconds: 0.12
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: ruleSets,
+            coreFactory: coreFactory
+        )
+
+        // Start Session 1 (sing-box) with 120ms auto-stop timer
+        let firstResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(firstResult.ok)
+        #expect(firstResult.status.phase == .ready)
+
+        // Block FIFO queue in refresh->resolveRuleSets, then enqueue replace: true before auto-stop fires
+        await ruleSets.pauseNextResolveCall()
+        let refreshTask = Task {
+            await session.refresh(rules: .default, dataDir: dirs.dataDir)
+        }
+        let resolvePaused = await waitUntil { await ruleSets.resolveStartedCount == 1 }
+        #expect(resolvePaused)
+
+        let replaceTask = Task {
+            await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        }
+
+        // Wait past Session 1's 120ms auto-stop deadline while replace is queued behind refresh
+        try await Task.sleep(for: .milliseconds(200))
+        await ruleSets.resumePausedResolve()
+
+        _ = await refreshTask.value
+        let replaceResult = await replaceTask.value
+        #expect(replaceResult.ok)
+        #expect(replaceResult.message != "START_CANCELLED")
+        #expect(replaceResult.status.phase == .ready)
+        #expect(replaceResult.status.stage == .verifiedDNS)
+
+        await session.shutdown()
+    }
+
+    @Test("same-profile replace cancels stale pendingRules and invalid replace preserves active session")
+    func sameProfileReplaceCancelsPendingRulesAndInvalidReplacePreservesActiveSession() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let clock = TestClock()
+        let network = MockNetworkController()
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let ruleSets = MockRuleSetManager()
+        let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let latestCoreLock = OSAllocatedUnfairLock<(any CoreProcessProtocol)?>(initialState: nil)
+        await bindUtunLifetime(network: network, to: latestCoreLock)
+
+        let coreFactory = makeShellCoreFactory(
+            scripts: { _, _, _ in
+                startCount.withLock { $0 += 1 }
+                return """
+                trap 'kill $child 2>/dev/null; exit 0' TERM
+                printf '+0400 2026-12-11 00:33:24 INFO sing-box started (0.01s)\\n' >&2
+                sleep 30 &
+                child=$!
+                wait $child
+                """
+            },
+            latestCoreLock: latestCoreLock
+        )
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(15),
+            tickInterval: .milliseconds(30),
+            healthProbeInterval: 10.0,
+            now: { clock.now }
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: ruleSets,
+            coreFactory: coreFactory
+        )
+
+        let initialConnect = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(initialConnect.ok)
+        #expect(startCount.withLock { $0 } == 1)
+
+        // Queue pendingRules via refresh with missing required geosite:netflix
+        let pendingRules = RoutingRules(routingMode: .rule, domains: [], geoRules: ["russia_pack", "geosite:netflix"], processes: [])
+        let refreshResult = await session.refresh(rules: pendingRules, dataDir: dirs.dataDir)
+        #expect(refreshResult.ok)
+        #expect(await session.hasPendingRulesForTesting)
+        let downloadStarted = await waitUntil { await ruleSets.downloadCount() == 1 }
+        #expect(downloadStarted)
+
+        // Invalid rules or invalid URL with replace: true must NOT drop the active session
+        let invalidRules = RoutingRules(routingMode: .rule, domains: ["localhost"], geoRules: [], processes: [])
+        let invalidRulesReplace = await session.connect(url: xrayURL, rules: invalidRules, dataDir: dirs.dataDir, replace: true)
+        #expect(!invalidRulesReplace.ok)
+        #expect(await session.currentStatus().phase == .ready)
+        #expect(startCount.withLock { $0 } == 1)
+
+        let invalidURLReplace = await session.connect(url: "not-a-valid-url", rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(!invalidURLReplace.ok)
+        #expect(await session.currentStatus().phase == .ready)
+        #expect(startCount.withLock { $0 } == 1)
+
+        // Same-profile replace: true must cancel stale pendingRules while keeping active session & tick loop alive
+        let sameReplace = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(sameReplace.ok)
+        #expect(!(await session.hasPendingRulesForTesting))
+
+        // Completing the cancelled pending download must NOT restart the session
+        await ruleSets.completePendingDownloads(dataDir: dirs.dataDir, succeed: true)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(startCount.withLock { $0 } == 1)
+        #expect(await session.currentStatus().phase == .ready)
+
+        // Confirm tick loop is still running after same-profile replace
+        let probeCountBefore = await probe.queryCount()
+        clock.advance(by: 11.0)
+        let probeFired = await waitUntil { await probe.queryCount() > probeCountBefore }
+        #expect(probeFired)
 
         await session.shutdown()
     }
