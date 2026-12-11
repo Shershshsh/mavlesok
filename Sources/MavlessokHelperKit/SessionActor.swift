@@ -278,11 +278,13 @@ public actor SessionActor {
     private var isShutDown = false
     private var status: SessionStatus = .initial
     private var sessionCounter: UInt64 = 0
-    private var lastEpochCancelledLaunch: UInt64 = 0
+    private var hasUnresolvedTeardownFailure = false
+    private var unresolvedTeardownTunName: String?
 
     // Active operational session state
     private var operational = false
     private var activeSessionID: UInt64?
+    private var activeSessionEpoch: UInt64?
     private var activeURL: String?
     private var activeProfile: ParsedProfile?
     private var activeRules: RoutingRules?
@@ -426,7 +428,13 @@ public actor SessionActor {
             do {
                 let validated = try rules.validated()
                 _ = try ProfileParser.parse(url)
-                if activeURL == url && activeRules == validated && activeDataDir == dataDir && status.phase == .ready {
+                if activeURL == url,
+                   activeRules == validated,
+                   activeDataDir == dataDir,
+                   status.phase == .ready,
+                   let sessionEpoch = activeSessionEpoch,
+                   isEpochCurrent(sessionEpoch)
+                {
                     cancelPendingRulesState()
                     return IPCCommandResult(ok: true, status: status, message: nil)
                 }
@@ -461,9 +469,9 @@ public actor SessionActor {
     }
 
     public func disconnect() async -> IPCCommandResult {
-        let stopEpoch = bumpEpochAndCancelProbe()
+        _ = bumpEpochAndCancelProbe()
         return await enqueue { [self] in
-            await self.performDisconnect(stopEpoch: stopEpoch)
+            await self.performDisconnect()
         }
     }
 
@@ -582,7 +590,12 @@ public actor SessionActor {
 
             if activeURL == url && activeRules == validated && activeDataDir == dataDir && status.phase == .ready {
                 cancelPendingRulesState()
-                restartTickLoopForCurrentEpoch()
+                activeSessionEpoch = attemptEpoch
+                if let activeSessionID {
+                    startTimersForActiveSession(sessionID: activeSessionID, sessionEpoch: attemptEpoch)
+                } else {
+                    restartTickLoopForCurrentEpoch()
+                }
                 return IPCCommandResult(ok: true, status: status, message: nil)
             }
 
@@ -594,6 +607,9 @@ public actor SessionActor {
             guard isEpochCurrent(attemptEpoch) else {
                 return cancelledLaunchResult()
             }
+        } else if replace && hasUnresolvedTeardownFailure {
+            // Do not blindly launch over broken utun/DNS state when replace interrupted a launch whose teardown failed.
+            return IPCCommandResult(ok: false, status: status, message: status.detail)
         }
 
         return await performLaunch(
@@ -747,18 +763,35 @@ public actor SessionActor {
         )
     }
 
-    private func performDisconnect(stopEpoch: UInt64) async -> IPCCommandResult {
+    private func performDisconnect() async -> IPCCommandResult {
         cancelPendingRulesState()
 
-        if !operational && activeCore == nil && !appliedDNS {
-            if lastEpochCancelledLaunch == stopEpoch {
-                if status.phase == .failed {
+        if !operational && activeCore == nil {
+            if appliedDNS {
+                do {
+                    try await network.restoreDNSFromJournal()
+                    appliedDNS = false
+                } catch {
+                    let message = "DNS restore failed: \(error.localizedDescription)"
+                    hasUnresolvedTeardownFailure = true
+                    let targetSessionID = status.sessionID
+                    if status.phase == .failed {
+                        let combined = status.detail.isEmpty
+                            ? message
+                            : (status.detail.contains(message) ? status.detail : "\(status.detail); \(message)")
+                        publishStatus(sessionID: targetSessionID, phase: .failed, stage: status.stage, detail: combined)
+                    } else {
+                        publishStatus(sessionID: targetSessionID, phase: .failed, stage: .cleanup, detail: message)
+                    }
+                    await logger.log(level: .error, message: "[session=\(targetSessionID)] disconnect DNS restore failed: \(message)")
                     return IPCCommandResult(ok: false, status: status, message: status.detail)
                 }
-                if status.phase == .disconnected && status.stage == .cancelled {
-                    return IPCCommandResult(ok: true, status: status, message: nil)
-                }
             }
+
+            if status.phase == .failed && hasUnresolvedTeardownFailure {
+                return IPCCommandResult(ok: false, status: status, message: status.detail)
+            }
+
             if status.phase != .disconnected {
                 let targetSessionID = status.sessionID
                 publishStatus(sessionID: targetSessionID, phase: .disconnected, stage: .idle, detail: "")
@@ -847,12 +880,23 @@ public actor SessionActor {
         // 1. Always restore any leftover crash-journal DNS state first (`docs/03` §3.1 #2).
         do {
             try await network.restoreDNSFromJournal()
+            appliedDNS = false
         } catch {
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] pre-launch DNS restore failed: \(detail)")
             publishStatus(sessionID: sessionID, phase: .failed, stage: .dnsRestore, detail: detail)
             return IPCCommandResult(ok: false, status: status, message: detail)
         }
+        if let staleTun = unresolvedTeardownTunName {
+            if await network.utunExists(staleTun) {
+                let detail = "TUN interface '\(staleTun)' remained active after core termination."
+                await logger.log(level: .error, message: "[session=\(sessionID)] pre-launch TUN check failed: \(detail)")
+                publishStatus(sessionID: sessionID, phase: .failed, stage: .cleanup, detail: detail)
+                return IPCCommandResult(ok: false, status: status, message: detail)
+            }
+            unresolvedTeardownTunName = nil
+        }
+        hasUnresolvedTeardownFailure = false
         guard isEpochCurrent(attemptEpoch) else {
             return cancelledLaunchResult(sessionID: sessionID)
         }
@@ -1073,6 +1117,7 @@ public actor SessionActor {
             let currentNow = configuration.now()
             operational = true
             activeSessionID = sessionID
+            activeSessionEpoch = attemptEpoch
             activeURL = url
             activeProfile = profile
             activeRules = validatedRules
@@ -1102,26 +1147,24 @@ public actor SessionActor {
                 allowRecoveryRestart: false
             )
 
+            if !operational {
+                // Core died during initial DnsProbe; performCleanup already published failed/core_exit.
+                return IPCCommandResult(ok: false, status: status, message: status.detail)
+            }
+
             guard isEpochCurrent(attemptEpoch) else {
                 // Roll back the just-started operational session due to cancellation during initial probe.
                 cancelPendingRulesState()
                 if let cleanupError = await performCleanup(origin: .internalRestart) {
-                    lastEpochCancelledLaunch = currentEpoch()
                     return IPCCommandResult(ok: false, status: status, message: cleanupError)
                 }
                 return cancelledLaunchResult(sessionID: sessionID)
-            }
-
-            if !operational {
-                // Core died during initial DnsProbe; performCleanup already published failed/core_exit.
-                return IPCCommandResult(ok: false, status: status, message: status.detail)
             }
 
             lastTickDate = configuration.now()
             return IPCCommandResult(ok: true, status: status, message: nil)
         } catch SessionLifecycleError.cancelled {
             if let rollbackError = await rollbackFailedAttempt(&attemptOutcome) {
-                lastEpochCancelledLaunch = currentEpoch()
                 publishStatus(sessionID: sessionID, phase: .failed, stage: .cleanup, detail: rollbackError)
                 return IPCCommandResult(ok: false, status: status, message: rollbackError)
             }
@@ -1129,12 +1172,13 @@ public actor SessionActor {
         } catch {
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] launch failed: \(detail)")
-            _ = await rollbackFailedAttempt(&attemptOutcome)
+            let rollbackError = await rollbackFailedAttempt(&attemptOutcome)
+            let combined = rollbackError.map { "\(detail); \($0)" } ?? detail
             let failureStage: SessionStage = (error is ConfigBuilderError || error is PortAllocationError)
                 ? .configuration
                 : tunStage
-            publishStatus(sessionID: sessionID, phase: .failed, stage: failureStage, detail: detail)
-            return IPCCommandResult(ok: false, status: status, message: detail)
+            publishStatus(sessionID: sessionID, phase: .failed, stage: failureStage, detail: combined)
+            return IPCCommandResult(ok: false, status: status, message: combined)
         }
     }
 
@@ -1203,21 +1247,30 @@ public actor SessionActor {
         if let tunName = outcome.tunName {
             let removed = await waitUntilUtunRemoved(tunName)
             if !removed {
+                unresolvedTeardownTunName = tunName
                 errors.append("TUN interface '\(tunName)' remained active after core termination.")
+            } else if unresolvedTeardownTunName == tunName {
+                unresolvedTeardownTunName = nil
             }
             outcome.tunName = nil
         }
         if outcome.appliedDNS {
             do {
                 try await network.restoreDNSFromJournal()
+                appliedDNS = false
             } catch {
+                appliedDNS = true
                 let message = "Rollback DNS restore failed after aborted launch: \(error.localizedDescription)"
                 await logger.log(level: .error, message: message)
                 errors.append(message)
             }
             outcome.appliedDNS = false
         }
-        return errors.isEmpty ? nil : errors.joined(separator: "; ")
+        if !errors.isEmpty {
+            hasUnresolvedTeardownFailure = true
+            return errors.joined(separator: "; ")
+        }
+        return nil
     }
 
     // MARK: - Cleanup
@@ -1272,7 +1325,10 @@ public actor SessionActor {
         if let tunToVerify {
             let removed = await waitUntilUtunRemoved(tunToVerify)
             if !removed {
+                unresolvedTeardownTunName = tunToVerify
                 errors.append("TUN interface '\(tunToVerify)' remained active after core termination.")
+            } else if unresolvedTeardownTunName == tunToVerify {
+                unresolvedTeardownTunName = nil
             }
         }
 
@@ -1297,6 +1353,7 @@ public actor SessionActor {
 
         if let coreExitDetail {
             let combined = errors.isEmpty ? coreExitDetail : ([coreExitDetail] + errors).joined(separator: "; ")
+            hasUnresolvedTeardownFailure = !errors.isEmpty
             publishStatus(sessionID: previousSessionID, phase: .failed, stage: .coreExit, detail: combined)
             await logger.log(level: .error, message: "[session=\(previousSessionID)] core exited: \(combined)")
             return combined
@@ -1304,11 +1361,18 @@ public actor SessionActor {
 
         if !errors.isEmpty {
             let combined = errors.joined(separator: "; ")
+            hasUnresolvedTeardownFailure = true
             publishStatus(sessionID: previousSessionID, phase: .failed, stage: .cleanup, detail: combined)
             await logger.log(level: .error, message: "[session=\(previousSessionID)] cleanup failed: \(combined)")
             return combined
         }
 
+        hasUnresolvedTeardownFailure = false
+        if shouldFlushDNS {
+            unresolvedTeardownTunName = nil
+        } else if case .shutdown = origin {
+            unresolvedTeardownTunName = nil
+        }
         if !suppressDisconnectedStatus {
             publishStatus(sessionID: previousSessionID, phase: .disconnected, stage: .idle, detail: "")
         }
@@ -1317,6 +1381,7 @@ public actor SessionActor {
 
     private func clearActiveSessionFields() {
         activeSessionID = nil
+        activeSessionEpoch = nil
         activeURL = nil
         activeProfile = nil
         activeRules = nil
@@ -1393,6 +1458,14 @@ public actor SessionActor {
         }
     }
 
+    private func shouldExecuteAutoStop(generation: UInt64, sessionID: UInt64, stopEpoch: UInt64) -> Bool {
+        !isShutDown
+            && operational
+            && autoStopGeneration == generation
+            && activeSessionID == sessionID
+            && isEpochCurrent(stopEpoch)
+    }
+
     private func handleAutoStopTimer(generation: UInt64, sessionID: UInt64, expectedEpoch: UInt64) async {
         // Check actor state and CAS-bump epoch without any intermediate `await` so a queued
         // `connect(replace: true)` can never be cancelled by an expiring timer from the prior session.
@@ -1405,13 +1478,23 @@ public actor SessionActor {
             return
         }
 
-        _ = await enqueue { [self] in
-            await self.logger.log(
-                level: .info,
-                message: "[session=\(sessionID)] auto-stop timer elapsed; disconnecting cleanly"
-            )
-            return await self.performDisconnect(stopEpoch: stopEpoch)
+        await enqueue { [self] in
+            await self.performAutoStop(generation: generation, sessionID: sessionID, stopEpoch: stopEpoch)
         }
+    }
+
+    private func performAutoStop(generation: UInt64, sessionID: UInt64, stopEpoch: UInt64) async {
+        guard shouldExecuteAutoStop(generation: generation, sessionID: sessionID, stopEpoch: stopEpoch) else {
+            return
+        }
+        await logger.log(
+            level: .info,
+            message: "[session=\(sessionID)] auto-stop timer elapsed; disconnecting cleanly"
+        )
+        guard shouldExecuteAutoStop(generation: generation, sessionID: sessionID, stopEpoch: stopEpoch) else {
+            return
+        }
+        _ = await performDisconnect()
     }
 
     private func performTick(generation: UInt64, expectedEpoch: UInt64) async {
@@ -1722,8 +1805,10 @@ public actor SessionActor {
     }
 
     private func cancelledLaunchResult(sessionID: UInt64? = nil) -> IPCCommandResult {
+        if hasUnresolvedTeardownFailure && status.phase == .failed {
+            return IPCCommandResult(ok: false, status: status, message: status.detail)
+        }
         let targetSessionID = sessionID ?? status.sessionID
-        lastEpochCancelledLaunch = currentEpoch()
         publishStatus(
             sessionID: targetSessionID,
             phase: .disconnected,

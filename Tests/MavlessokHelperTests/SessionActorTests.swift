@@ -31,11 +31,24 @@ private actor MockNetworkController: NetworkControlling {
     var restoreError: Error?
     var flushError: Error?
 
+    private var applyTunDNSGate: CheckedContinuation<Void, Never>?
+    private var pauseNextApplyTunDNSFlag = false
+    private(set) var applyTunDNSStartedCount = 0
+
     private(set) var pickFreeUtunCalls = 0
     private(set) var utunExistsCalls: [String] = []
     private(set) var applyTunDNSCalls: [(dnsIP: String, core: CoreKind)] = []
     private(set) var restoreCalls = 0
     private(set) var flushCalls = 0
+
+    func pauseNextApplyTunDNS() {
+        pauseNextApplyTunDNSFlag = true
+    }
+
+    func resumePausedApplyTunDNS() {
+        applyTunDNSGate?.resume()
+        applyTunDNSGate = nil
+    }
 
     func setUtunExists(_ exists: Bool) {
         utunExistsHandler = { _ in exists }
@@ -72,6 +85,13 @@ private actor MockNetworkController: NetworkControlling {
     }
 
     func applyTunDNS(_ dnsIP: String, core: CoreKind) async throws -> [DnsRestoreEntry] {
+        applyTunDNSStartedCount += 1
+        if pauseNextApplyTunDNSFlag {
+            pauseNextApplyTunDNSFlag = false
+            await withCheckedContinuation { continuation in
+                applyTunDNSGate = continuation
+            }
+        }
         applyTunDNSCalls.append((dnsIP, core))
         if let applyTunDNSError {
             throw applyTunDNSError
@@ -352,6 +372,103 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+private final class StubCoreProcess: CoreProcessProtocol, Sendable {
+    private struct State: Sendable {
+        var running = false
+        var exitCode: Int32?
+        var signals = CoreSignalState(ready: false)
+        var pauseNextStop = false
+        var stopEntered = false
+        var stopResumedBeforeStore = false
+        var stopContinuation: CheckedContinuation<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var hasEnteredStop: Bool {
+        state.withLock { $0.stopEntered }
+    }
+
+    func setPauseNextStop(_ pause: Bool) {
+        state.withLock {
+            $0.pauseNextStop = pause
+            $0.stopResumedBeforeStore = false
+        }
+    }
+
+    func crash(fatal: String?, exitCode: Int32) {
+        state.withLock {
+            $0.running = false
+            $0.exitCode = exitCode
+            $0.signals.fatal = fatal
+        }
+    }
+
+    func resumeStop() {
+        let continuation = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            s.running = false
+            if let c = s.stopContinuation {
+                s.stopContinuation = nil
+                return c
+            }
+            s.stopResumedBeforeStore = true
+            return nil
+        }
+        continuation?.resume()
+    }
+
+    func start() throws {
+        state.withLock {
+            $0.running = true
+            $0.signals.ready = true
+        }
+    }
+
+    func isRunning() -> Bool {
+        state.withLock { $0.running }
+    }
+
+    func exitCode() -> Int32? {
+        state.withLock { $0.exitCode }
+    }
+
+    func stop() async {
+        let shouldPause = state.withLock { s -> Bool in
+            s.stopEntered = true
+            if s.pauseNextStop {
+                s.pauseNextStop = false
+                return true
+            }
+            s.running = false
+            return false
+        }
+        if shouldPause {
+            await withCheckedContinuation { continuation in
+                let shouldResumeImmediately = state.withLock { s -> Bool in
+                    if s.stopResumedBeforeStore {
+                        s.stopResumedBeforeStore = false
+                        s.running = false
+                        return true
+                    }
+                    s.stopContinuation = continuation
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    func currentSignals() -> CoreSignalState {
+        state.withLock { $0.signals }
+    }
+
+    func xrayConnectionsSnapshot() -> [ConnectionSnapshot] {
+        []
+    }
 }
 
 // MARK: - Test Suite
@@ -1929,6 +2046,458 @@ struct SessionActorTests {
         clock.advance(by: 11.0)
         let probeFired = await waitUntil { await probe.queryCount() > probeCountBefore }
         #expect(probeFired)
+
+        await session.shutdown()
+    }
+
+    // MARK: - 10. Round 2 Fix Regression Tests
+
+    @Test("auto-stop timer queued while handleUnexpectedCoreExit is stopping core does not overwrite failed/core_exit")
+    func autoStopTimerQueuedDuringCoreExitPreservesFailedStatus() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let stubCore = StubCoreProcess()
+        await network.setUtunExistsHandler { _ in stubCore.isRunning() }
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(20),
+            autoStopSeconds: 0.12
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in stubCore }
+        )
+
+        let pushEventsLock = OSAllocatedUnfairLock<[HelperPushEvent]>(initialState: [])
+        let stream = await session.subscribePushEvents()
+        let listenerTask = Task {
+            for await event in stream {
+                pushEventsLock.withLock { $0.append(event) }
+            }
+        }
+        defer { listenerTask.cancel() }
+
+        let connectResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(connectResult.ok)
+        #expect(connectResult.status.phase == .ready)
+        let epochAfterConnect = await session.currentEpochForTesting
+
+        // Pause inside core.stop() during handleUnexpectedCoreExit so auto-stop timer queues behind it.
+        stubCore.setPauseNextStop(true)
+        stubCore.crash(fatal: "FATAL crash before auto-stop", exitCode: 2)
+
+        let enteredCoreStop = await waitUntil { stubCore.hasEnteredStop }
+        #expect(enteredCoreStop)
+
+        // Epoch increments when handleAutoStopTimer passes its pre-enqueue guard and queues performDisconnect.
+        let autoStopEnqueued = await waitUntil(timeout: .seconds(3)) {
+            await session.currentEpochForTesting > epochAfterConnect
+        }
+        #expect(autoStopEnqueued)
+
+        // Release handleUnexpectedCoreExit and flush queueTail so the queued auto-stop closure runs.
+        stubCore.resumeStop()
+        _ = await session.refresh(rules: .default, dataDir: dirs.dataDir)
+
+        let finalStatus = await session.currentStatus()
+        #expect(finalStatus.phase == .failed)
+        #expect(finalStatus.stage == .coreExit)
+        #expect(finalStatus.detail.contains("FATAL crash before auto-stop"))
+
+        let disconnectedAfterFailure = pushEventsLock.withLock { events in
+            let statuses = events.compactMap { event -> SessionStatus? in
+                guard case .sessionStatus(let s) = event else { return nil }
+                return s
+            }
+            guard let failedIndex = statuses.firstIndex(where: { $0.phase == .failed && $0.stage == .coreExit }) else {
+                return true
+            }
+            return statuses[failedIndex...].contains { $0.phase == .disconnected }
+        }
+        #expect(!disconnectedAfterFailure)
+
+        await session.shutdown()
+    }
+
+    @Test("auto-stop timer queued before connect(replace: true) does not bypass cleanup failure abort")
+    func autoStopTimerQueuedBeforeReplacePreservesCleanupFailure() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let ruleSets = MockRuleSetManager()
+        let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let latestCoreLock = OSAllocatedUnfairLock<(any CoreProcessProtocol)?>(initialState: nil)
+        await bindUtunLifetime(network: network, to: latestCoreLock)
+
+        let coreFactory = makeShellCoreFactory(
+            scripts: { _, core, _ in
+                startCount.withLock { $0 += 1 }
+                if core == .singBox {
+                    return """
+                    trap 'kill $child 2>/dev/null; exit 0' TERM
+                    printf '+0400 2026-12-11 00:33:24 INFO sing-box started (0.01s)\\n' >&2
+                    sleep 30 &
+                    child=$!
+                    wait $child
+                    """
+                }
+                return """
+                trap 'kill $child 2>/dev/null; exit 0' TERM
+                printf '[Warning] core: Xray 26.11.9 started\\n'
+                sleep 30 &
+                child=$!
+                wait $child
+                """
+            },
+            latestCoreLock: latestCoreLock
+        )
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(15),
+            tickInterval: .milliseconds(30),
+            autoStopSeconds: 0.12,
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: ruleSets,
+            coreFactory: coreFactory
+        )
+
+        let initialConnect = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(initialConnect.ok)
+        let epochAfterConnect = await session.currentEpochForTesting
+
+        // Pause FIFO queue in refresh->resolveRuleSets until auto-stop timer queues behind it.
+        await ruleSets.pauseNextResolveCall()
+        let refreshTask = Task {
+            await session.refresh(rules: .default, dataDir: dirs.dataDir)
+        }
+        let resolvePaused = await waitUntil { await ruleSets.resolveStartedCount == 1 }
+        #expect(resolvePaused)
+
+        let autoStopEnqueued = await waitUntil(timeout: .seconds(3)) {
+            await session.currentEpochForTesting > epochAfterConnect
+        }
+        #expect(autoStopEnqueued)
+
+        // Make utun teardown fail, then enqueue replace: true behind the already-queued auto-stop closure.
+        await network.setUtunExists(true)
+        let replaceTask = Task {
+            await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        }
+        let replaceEpochBumped = await waitUntil {
+            await session.currentEpochForTesting > epochAfterConnect + 1
+        }
+        #expect(replaceEpochBumped)
+
+        await ruleSets.resumePausedResolve()
+        _ = await refreshTask.value
+        let replaceResult = await replaceTask.value
+
+        #expect(!replaceResult.ok)
+        #expect(replaceResult.status.phase == .failed)
+        #expect(replaceResult.status.stage == .cleanup)
+        #expect(replaceResult.message?.contains("utun99") == true)
+        #expect(startCount.withLock { $0 } == 1)
+        #expect(await session.currentStatus().phase == .failed)
+
+        await network.setUtunExists(false)
+        await session.shutdown()
+    }
+
+    @Test("concurrent second disconnect during rollbackFailedAttempt preserves failed/cleanup and blocks replace")
+    func concurrentDisconnectDuringRollbackFailedAttemptPreservesFailedCleanup() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        await network.setUtunExists(true)
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let stubCore = StubCoreProcess()
+        let spawnCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                spawnCount.withLock { $0 += 1 }
+                return stubCore
+            }
+        )
+
+        // Pause inside applyTunDNS so attemptOutcome.appliedDNS is true before operational becomes true.
+        await network.pauseNextApplyTunDNS()
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+        let reachedApplyDNS = await waitUntil { await network.applyTunDNSStartedCount == 1 }
+        #expect(reachedApplyDNS)
+
+        // Cancel launch with first disconnect, then pause inside rollbackFailedAttempt->core.stop().
+        stubCore.setPauseNextStop(true)
+        let disconnect1Task = Task { await session.disconnect() }
+        let epoch1Reached = await waitUntil { await session.currentEpochForTesting == 1 }
+        #expect(epoch1Reached)
+
+        await network.resumePausedApplyTunDNS()
+        let enteredRollbackStop = await waitUntil { stubCore.hasEnteredStop }
+        #expect(enteredRollbackStop)
+
+        // Second concurrent disconnect arrives while rollbackFailedAttempt is suspended, bumping epoch to 2.
+        let disconnect2Task = Task { await session.disconnect() }
+        let epoch2Reached = await waitUntil { await session.currentEpochForTesting == 2 }
+        #expect(epoch2Reached)
+
+        stubCore.resumeStop()
+
+        let connectResult = await connectTask.value
+        let disconnect1Result = await disconnect1Task.value
+        let disconnect2Result = await disconnect2Task.value
+
+        #expect(!connectResult.ok)
+        #expect(connectResult.status.phase == .failed)
+        #expect(connectResult.status.stage == .cleanup)
+        #expect(connectResult.message?.contains("utun99") == true)
+
+        #expect(!disconnect1Result.ok)
+        #expect(disconnect1Result.status.phase == .failed)
+        #expect(disconnect1Result.status.stage == .cleanup)
+        #expect(disconnect1Result.message?.contains("utun99") == true)
+
+        #expect(!disconnect2Result.ok)
+        #expect(disconnect2Result.status.phase == .failed)
+        #expect(disconnect2Result.status.stage == .cleanup)
+        #expect(disconnect2Result.message?.contains("utun99") == true)
+
+        let currentStatus = await session.currentStatus()
+        #expect(currentStatus.phase == .failed)
+        #expect(currentStatus.stage == .cleanup)
+
+        // replace: true must not blindly launch over an unresolved teardown failure.
+        let blockedReplace = await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(!blockedReplace.ok)
+        #expect(blockedReplace.status.phase == .failed)
+        #expect(blockedReplace.status.stage == .cleanup)
+        #expect(spawnCount.withLock { $0 } == 1)
+
+        // Explicit connect(replace: false) while utun99 is still active must also fail on the leftover utun check.
+        let blockedRetry = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(!blockedRetry.ok)
+        #expect(blockedRetry.status.phase == .failed)
+        #expect(blockedRetry.status.stage == .cleanup)
+        #expect(spawnCount.withLock { $0 } == 1)
+
+        // Resetting network after utun clears recovers cleanly.
+        await network.setUtunExists(false)
+        let resetResult = await session.resetNetwork()
+        #expect(resetResult.ok)
+        #expect(resetResult.status.phase == .disconnected)
+        #expect(resetResult.status.stage == .idle)
+
+        await session.shutdown()
+    }
+
+    @Test("concurrent disconnect and replace during initial-probe cleanup failure preserve failed/cleanup")
+    func concurrentDisconnectAndReplaceDuringInitialProbeCleanupFailure() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        await network.setUtunExists(true)
+        let probeStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let probe = MockDnsProbeTransport { _, _, _ in
+            probeStarted.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(10))
+            return Data()
+        }
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let stubCore = StubCoreProcess()
+        let spawnCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                spawnCount.withLock { $0 += 1 }
+                return stubCore
+            }
+        )
+
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+        let reachedInitialProbe = await waitUntil { probeStarted.withLock { $0 } }
+        #expect(reachedInitialProbe)
+
+        // Pause inside performCleanup(origin: .internalRestart) -> core.stop(), then cancel via replace: true.
+        stubCore.setPauseNextStop(true)
+        let replaceTask = Task {
+            await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        }
+        let enteredCleanupStop = await waitUntil { stubCore.hasEnteredStop }
+        #expect(enteredCleanupStop)
+
+        // Concurrent disconnect arrives while initial-probe cleanup is suspended, bumping epoch again.
+        let disconnectTask = Task { await session.disconnect() }
+        let epoch2Reached = await waitUntil { await session.currentEpochForTesting == 2 }
+        #expect(epoch2Reached)
+
+        stubCore.resumeStop()
+
+        let connectResult = await connectTask.value
+        let replaceResult = await replaceTask.value
+        let disconnectResult = await disconnectTask.value
+
+        #expect(!connectResult.ok)
+        #expect(connectResult.status.phase == .failed)
+        #expect(connectResult.status.stage == .cleanup)
+
+        #expect(!replaceResult.ok)
+        #expect(replaceResult.status.phase == .failed)
+        #expect(replaceResult.status.stage == .cleanup)
+
+        #expect(!disconnectResult.ok)
+        #expect(disconnectResult.status.phase == .failed)
+        #expect(disconnectResult.status.stage == .cleanup)
+        #expect(spawnCount.withLock { $0 } == 1)
+
+        await network.setUtunExists(false)
+        await session.shutdown()
+    }
+
+    @Test("rollbackFailedAttempt keeps appliedDNS on DNS restore failure so disconnect retries restore and retry connect recovers")
+    func rollbackFailedAttemptPreservesAppliedDNSOnRestoreFailure() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        await network.pauseNextApplyTunDNS()
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+        let reachedApplyDNS = await waitUntil { await network.applyTunDNSStartedCount == 1 }
+        #expect(reachedApplyDNS)
+
+        await network.setRestoreError(MacNetworkError.dnsRestoreFailed(services: ["Wi-Fi"], detail: "busy"))
+        let disconnect1Task = Task { await session.disconnect() }
+        let epoch1Reached = await waitUntil { await session.currentEpochForTesting == 1 }
+        #expect(epoch1Reached)
+
+        await network.resumePausedApplyTunDNS()
+        let connectResult = await connectTask.value
+        let disconnect1Result = await disconnect1Task.value
+
+        #expect(!connectResult.ok)
+        #expect(connectResult.status.phase == .failed)
+        #expect(connectResult.status.stage == .cleanup)
+        #expect(!disconnect1Result.ok)
+        #expect(disconnect1Result.status.phase == .failed)
+        let restoreCountAfterFirstDisconnect = await network.restoreCalls
+        #expect(restoreCountAfterFirstDisconnect >= 3) // pre-launch + rollbackFailedAttempt + disconnect retry
+
+        // Clear restoreError and retry explicit connect(replace: false) -> pre-launch restore passes and launches cleanly.
+        await network.setRestoreError(nil)
+        let retryConnect = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(retryConnect.ok)
+        #expect(retryConnect.status.phase == .ready)
+        #expect(retryConnect.status.stage == .verifiedDNS)
 
         await session.shutdown()
     }
