@@ -42,7 +42,8 @@ struct SystemNetworkParsersTests {
           interface: utun99
               flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
         """
-        #expect(SystemNetworkParsers.parseRouteGetDefault(utunOutput) == "utun99")
+        #expect(SystemNetworkParsers.parseRouteGetDefault(utunOutput) == nil)
+        #expect(SystemNetworkParsers.parseRouteGetDefault(utunOutput, ignoreUtun: false) == "utun99")
 
         let errorOutput = "route: writing to routing socket: not in table\n"
         #expect(SystemNetworkParsers.parseRouteGetDefault(errorOutput) == nil)

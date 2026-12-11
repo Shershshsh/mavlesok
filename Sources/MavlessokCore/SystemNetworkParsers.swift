@@ -19,13 +19,18 @@ public enum SystemNetworkParsers: Sendable {
     }
 
     /// Extracts the interface name from `route -n get default` output (`interface: <iface>`).
-    public static func parseRouteGetDefault(_ output: String) -> String? {
+    /// By default (`ignoreUtun: true`), returns `nil` when the default route points to a `utun*` tunnel interface.
+    public static func parseRouteGetDefault(_ output: String, ignoreUtun: Bool = true) -> String? {
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix("interface:") else { continue }
             let remainder = trimmed.dropFirst("interface:".count)
             if let iface = remainder.split(whereSeparator: \.isWhitespace).first {
-                return String(iface)
+                let name = String(iface)
+                if ignoreUtun && name.hasPrefix("utun") {
+                    return nil
+                }
+                return name
             }
         }
         return nil
