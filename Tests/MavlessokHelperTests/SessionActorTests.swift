@@ -2501,4 +2501,227 @@ struct SessionActorTests {
 
         await session.shutdown()
     }
+
+    // MARK: - 11. Round 3 Fix Regression Tests
+
+    @Test("disconnect after transient rollbackFailedAttempt DNS failure clears flag and allows subsequent connect(replace: true)")
+    func disconnectAfterTransientRollbackDnsFailureClearsFlagAndAllowsReplace() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        await network.pauseNextApplyTunDNS()
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+        let reachedApplyDNS = await waitUntil { await network.applyTunDNSStartedCount == 1 }
+        #expect(reachedApplyDNS)
+
+        await network.setRestoreError(MacNetworkError.dnsRestoreFailed(services: ["Wi-Fi"], detail: "transient"))
+        let disconnect1Task = Task { await session.disconnect() }
+        let epoch1Reached = await waitUntil { await session.currentEpochForTesting == 1 }
+        #expect(epoch1Reached)
+
+        await network.resumePausedApplyTunDNS()
+        let connectResult = await connectTask.value
+        let disconnect1Result = await disconnect1Task.value
+        #expect(!connectResult.ok)
+        #expect(connectResult.status.phase == .failed)
+        #expect(!disconnect1Result.ok)
+        #expect(disconnect1Result.status.phase == .failed)
+
+        // Once DNS restore error clears, disconnect() must restore DNS, clear the failure flag, and return ok: true (disconnected/idle).
+        await network.setRestoreError(nil)
+        let disconnect2Result = await session.disconnect()
+        #expect(disconnect2Result.ok)
+        #expect(disconnect2Result.status.phase == .disconnected)
+        #expect(disconnect2Result.status.stage == .idle)
+        #expect(await session.currentStatus().phase == .disconnected)
+
+        // Subsequent connect(replace: true) must succeed rather than staying blocked.
+        let replaceConnect = await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(replaceConnect.ok)
+        #expect(replaceConnect.status.phase == .ready)
+        #expect(replaceConnect.status.stage == .verifiedDNS)
+
+        await session.shutdown()
+    }
+
+    @Test("resetNetwork fails while leaked utun still exists and succeeds once utun is gone")
+    func resetNetworkChecksLeakedUtunBeforeClearingFailure() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        await network.setUtunExists(true)
+        let probeStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let probe = MockDnsProbeTransport { _, _, _ in
+            probeStarted.withLock { $0 = true }
+            try await Task.sleep(for: .seconds(10))
+            return Data()
+        }
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let stubCore = StubCoreProcess()
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in stubCore }
+        )
+
+        let connectTask = Task {
+            await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        }
+        let reachedInitialProbe = await waitUntil { probeStarted.withLock { $0 } }
+        #expect(reachedInitialProbe)
+
+        let initialDisconnect = await session.disconnect()
+        let connectResult = await connectTask.value
+        #expect(!connectResult.ok)
+        #expect(!initialDisconnect.ok)
+        #expect(initialDisconnect.status.phase == .failed)
+        #expect(initialDisconnect.status.stage == .cleanup)
+
+        // resetNetwork while utun99 is still active must fail and preserve unresolved failure state.
+        let resetWhileUtunActive = await session.resetNetwork()
+        #expect(!resetWhileUtunActive.ok)
+        #expect(resetWhileUtunActive.status.phase == .failed)
+        #expect(resetWhileUtunActive.status.stage == .cleanup)
+        #expect(resetWhileUtunActive.message?.contains("utun99") == true)
+
+        let disconnectStillFails = await session.disconnect()
+        #expect(!disconnectStillFails.ok)
+        #expect(disconnectStillFails.status.phase == .failed)
+        #expect(disconnectStillFails.status.stage == .cleanup)
+
+        // Once leaked utun disappears, resetNetwork succeeds cleanly.
+        await network.setUtunExists(false)
+        let resetRecovered = await session.resetNetwork()
+        #expect(resetRecovered.ok)
+        #expect(resetRecovered.status.phase == .disconnected)
+        #expect(resetRecovered.status.stage == .idle)
+
+        await session.shutdown()
+    }
+
+    @Test("connect(replace: true) succeeds after resetNetwork flush failure and after transient leaked utun clears")
+    func connectReplaceRecoversAfterFlushFailureAndTransientUtun() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        let forceUtunStuck = OSAllocatedUnfairLock<Bool>(initialState: false)
+        await network.setUtunExistsHandler { _ in
+            forceUtunStuck.withLock { $0 } || (stubCores.withLock { $0.last?.isRunning() ?? false })
+        }
+        let probe = MockDnsProbeTransport()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: probe,
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        // Part A: resetNetwork fails only on flushDNSCache -> connect(replace: true) must recover and succeed.
+        let connect1 = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(connect1.ok)
+
+        await network.setFlushError(MacNetworkError.dnsCacheFlushFailed(stage: "mDNSResponder", detail: "busy"))
+        let resetFail = await session.resetNetwork()
+        #expect(!resetFail.ok)
+        #expect(resetFail.status.phase == .failed)
+        #expect(resetFail.status.stage == .cleanup)
+
+        await network.setFlushError(nil)
+        let replaceAfterFlushFail = await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(replaceAfterFlushFail.ok)
+        #expect(replaceAfterFlushFail.status.phase == .ready)
+        #expect(replaceAfterFlushFail.status.stage == .verifiedDNS)
+
+        // Part B: transient utun failure during disconnect clears later -> connect(replace: true) verifies and succeeds.
+        forceUtunStuck.withLock { $0 = true }
+        let disconnectFail = await session.disconnect()
+        #expect(!disconnectFail.ok)
+        #expect(disconnectFail.status.phase == .failed)
+        #expect(disconnectFail.status.stage == .cleanup)
+
+        forceUtunStuck.withLock { $0 = false }
+        let replaceAfterUtunCleared = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(replaceAfterUtunCleared.ok)
+        #expect(replaceAfterUtunCleared.status.phase == .ready)
+        #expect(replaceAfterUtunCleared.status.stage == .verifiedDNS)
+
+        await session.shutdown()
+    }
 }

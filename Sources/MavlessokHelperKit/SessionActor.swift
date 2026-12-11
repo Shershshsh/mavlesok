@@ -608,8 +608,9 @@ public actor SessionActor {
                 return cancelledLaunchResult()
             }
         } else if replace && hasUnresolvedTeardownFailure {
-            // Do not blindly launch over broken utun/DNS state when replace interrupted a launch whose teardown failed.
-            return IPCCommandResult(ok: false, status: status, message: status.detail)
+            if let recoveryError = await recoverLeftoverTeardownState() {
+                return IPCCommandResult(ok: false, status: status, message: recoveryError)
+            }
         }
 
         return await performLaunch(
@@ -767,29 +768,8 @@ public actor SessionActor {
         cancelPendingRulesState()
 
         if !operational && activeCore == nil {
-            if appliedDNS {
-                do {
-                    try await network.restoreDNSFromJournal()
-                    appliedDNS = false
-                } catch {
-                    let message = "DNS restore failed: \(error.localizedDescription)"
-                    hasUnresolvedTeardownFailure = true
-                    let targetSessionID = status.sessionID
-                    if status.phase == .failed {
-                        let combined = status.detail.isEmpty
-                            ? message
-                            : (status.detail.contains(message) ? status.detail : "\(status.detail); \(message)")
-                        publishStatus(sessionID: targetSessionID, phase: .failed, stage: status.stage, detail: combined)
-                    } else {
-                        publishStatus(sessionID: targetSessionID, phase: .failed, stage: .cleanup, detail: message)
-                    }
-                    await logger.log(level: .error, message: "[session=\(targetSessionID)] disconnect DNS restore failed: \(message)")
-                    return IPCCommandResult(ok: false, status: status, message: status.detail)
-                }
-            }
-
-            if status.phase == .failed && hasUnresolvedTeardownFailure {
-                return IPCCommandResult(ok: false, status: status, message: status.detail)
+            if let recoveryError = await recoverLeftoverTeardownState() {
+                return IPCCommandResult(ok: false, status: status, message: recoveryError)
             }
 
             if status.phase != .disconnected {
@@ -1280,7 +1260,7 @@ public actor SessionActor {
 
         let previousSessionID = activeSessionID ?? status.sessionID
         let coreToStop = activeCore
-        let tunToVerify = activeTunName
+        let tunToVerify = activeTunName ?? unresolvedTeardownTunName
         let shouldRestoreDNS: Bool
         let shouldFlushDNS: Bool
         let suppressDisconnectedStatus: Bool
@@ -1368,15 +1348,60 @@ public actor SessionActor {
         }
 
         hasUnresolvedTeardownFailure = false
-        if shouldFlushDNS {
-            unresolvedTeardownTunName = nil
-        } else if case .shutdown = origin {
-            unresolvedTeardownTunName = nil
-        }
         if !suppressDisconnectedStatus {
             publishStatus(sessionID: previousSessionID, phase: .disconnected, stage: .idle, detail: "")
         }
         return nil
+    }
+
+    /// Re-verifies and resolves any leftover DNS or leaked `utun` state from a failed teardown.
+    private func recoverLeftoverTeardownState() async -> String? {
+        var errors: [String] = []
+
+        if appliedDNS {
+            do {
+                try await network.restoreDNSFromJournal()
+                appliedDNS = false
+            } catch {
+                errors.append("DNS restore failed: \(error.localizedDescription)")
+            }
+        }
+
+        if let staleTun = unresolvedTeardownTunName {
+            let removed = await waitUntilUtunRemoved(staleTun)
+            if !removed {
+                errors.append("TUN interface '\(staleTun)' remained active after core termination.")
+            } else {
+                unresolvedTeardownTunName = nil
+            }
+        }
+
+        if errors.isEmpty {
+            hasUnresolvedTeardownFailure = false
+            return nil
+        }
+
+        hasUnresolvedTeardownFailure = true
+        let targetSessionID = status.sessionID
+        let existingDetail = (status.phase == .failed) ? status.detail : ""
+        let mergedDetail = mergeFailureDetail(existing: existingDetail, newErrors: errors)
+        let targetStage: SessionStage = (status.phase == .failed) ? status.stage : .cleanup
+        if status.phase != .failed || status.detail != mergedDetail {
+            publishStatus(sessionID: targetSessionID, phase: .failed, stage: targetStage, detail: mergedDetail)
+        }
+        await logger.log(
+            level: .error,
+            message: "[session=\(targetSessionID)] leftover teardown recovery failed: \(mergedDetail)"
+        )
+        return mergedDetail
+    }
+
+    private func mergeFailureDetail(existing: String, newErrors: [String]) -> String {
+        var parts = existing.isEmpty ? [] : [existing]
+        for error in newErrors where !existing.contains(error) {
+            parts.append(error)
+        }
+        return parts.joined(separator: "; ")
     }
 
     private func clearActiveSessionFields() {
