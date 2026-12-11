@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import MavlessokCore
 @testable import MavlessokHelperKit
+import os
 import Testing
 
 @Suite("CoreProcess")
@@ -295,13 +296,11 @@ struct CoreProcessTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         // 1. Verify parent descriptors without FD_CLOEXEC are closed in child via POSIX_SPAWN_CLOEXEC_DEFAULT.
-        let devNullFD = Darwin.open("/dev/null", O_RDONLY)
-        #expect(devNullFD >= 0)
-        let probeFD: Int32 = 19
-        let dupRes = Darwin.dup2(devNullFD, probeFD)
-        Darwin.close(devNullFD)
-        #expect(dupRes == probeFD)
+        let probeFD = Darwin.open("/dev/null", O_RDONLY)
+        #expect(probeFD >= 0)
         defer { _ = Darwin.close(probeFD) }
+        let probeFlags = Darwin.fcntl(probeFD, F_GETFD, 0)
+        #expect(probeFlags >= 0 && (probeFlags & FD_CLOEXEC) == 0)
 
         let lines = LockedLines()
         let cloexecProcess = PosixCoreProcess(
@@ -417,6 +416,497 @@ struct CoreProcessTests {
         try orphan.start()
         #expect(orphan.isRunning())
         #expect(try jsonFiles(in: tempDir).count == 1)
+    }
+
+    @Test("kills same-PGID grandchild holding stdout/stderr after parent exits on SIGTERM or naturally")
+    func killsSameProcessGroupGrandchildHoldingPipesAfterParentExits() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Case A: Direct child traps TERM and exits 0 immediately, leaving grandchild in -pid ignoring TERM.
+        let grandchildPidFile = tempDir.appendingPathComponent("grandchild-a.pid")
+        let lines = LockedLines()
+        let scriptA = """
+        trap 'exit 0' TERM
+        (
+          trap '' TERM
+          printf '%s\n' "$$" > '\(grandchildPidFile.path)'
+          printf 'grandchild-ready\n'
+          sleep 4
+        ) &
+        wait
+        """
+
+        var recordedGrandchildPID: pid_t?
+        defer {
+            if let pid = recordedGrandchildPID, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
+        let processA = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/bin/sh",
+            configData: Data(#"{"secret":"grandchild-a"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            gracefulTimeout: .milliseconds(200),
+            argumentsBuilder: { _ in ["-c", scriptA] },
+            onLine: { lines.append($0) }
+        )
+
+        try processA.start()
+        let readyA = await waitUntil {
+            lines.contains("grandchild-ready") && FileManager.default.fileExists(atPath: grandchildPidFile.path)
+        }
+        #expect(readyA)
+        if let pidString = try? String(contentsOf: grandchildPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int32(pidString) {
+            recordedGrandchildPID = parsed
+        }
+        let pidA = try #require(recordedGrandchildPID)
+
+        let clock = ContinuousClock()
+        let stopStartA = clock.now
+        await processA.stop()
+        let elapsedA = clock.now - stopStartA
+
+        #expect(elapsedA < .seconds(2))
+        #expect(!processA.isRunning())
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+        let grandchildDead = await waitUntil(timeout: .seconds(1)) {
+            Darwin.kill(pidA, 0) != 0 && errno == ESRCH
+        }
+        #expect(grandchildDead)
+
+        // Case B: Direct child exits naturally before stop() while same-PGID grandchild holds pipe open.
+        let naturalPidFile = tempDir.appendingPathComponent("grandchild-b.pid")
+        let linesB = LockedLines()
+        let scriptB = """
+        (
+          trap '' TERM
+          printf '%s\n' "$$" > '\(naturalPidFile.path)'
+          printf 'natural-grandchild-ready\n'
+          sleep 4
+        ) &
+        exit 0
+        """
+
+        var recordedNaturalPID: pid_t?
+        defer {
+            if let pid = recordedNaturalPID, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
+        let processB = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/bin/sh",
+            configData: Data(#"{"secret":"grandchild-b"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            gracefulTimeout: .milliseconds(200),
+            argumentsBuilder: { _ in ["-c", scriptB] },
+            onLine: { linesB.append($0) }
+        )
+
+        try processB.start()
+        let readyB = await waitUntil {
+            linesB.contains("natural-grandchild-ready") && FileManager.default.fileExists(atPath: naturalPidFile.path)
+        }
+        #expect(readyB)
+        if let pidString = try? String(contentsOf: naturalPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int32(pidString) {
+            recordedNaturalPID = parsed
+        }
+        let pidB = try #require(recordedNaturalPID)
+
+        // Give direct child a brief moment to exit naturally before stop() (without calling isRunning()).
+        try await Task.sleep(for: .milliseconds(50))
+
+        let stopStartB = clock.now
+        await processB.stop()
+        let elapsedB = clock.now - stopStartB
+
+        #expect(elapsedB < .seconds(2))
+        #expect(!processB.isRunning())
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+        let naturalGrandchildDead = await waitUntil(timeout: .seconds(1)) {
+            Darwin.kill(pidB, 0) != 0 && errno == ESRCH
+        }
+        #expect(naturalGrandchildDead)
+    }
+
+    @Test("stop() unlinks temp config immediately and returns within bounded drain timeout when escaped descendant holds pipe")
+    func stopUnlinksConfigAndReturnsPromptlyWhenEscapedDescendantHoldsPipe() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let escapedPidFile = tempDir.appendingPathComponent("escaped.pid")
+        let lines = LockedLines()
+        // Child spawns a new-session (POSIX::setsid) grandchild keeping stdout open for 3s.
+        let perlProgram = """
+        use POSIX qw(setsid);
+        my $pid = fork();
+        die "fork failed" unless defined $pid;
+        if ($pid == 0) {
+            setsid();
+            open my $fh, ">", $ARGV[0] or die $!;
+            print $fh $$;
+            close $fh;
+            select(undef, undef, undef, 1.2);
+            print "late-eof-line\\n";
+            exit 0;
+        }
+        $|=1;
+        print "parent-ready\\n";
+        select(undef, undef, undef, 30.0);
+        """
+
+        var escapedPID: pid_t?
+        defer {
+            if let pid = escapedPID, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
+        let process = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/usr/bin/perl",
+            configData: Data(#"{"secret":"escaped"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            gracefulTimeout: .milliseconds(100),
+            readerDrainTimeout: .milliseconds(250),
+            argumentsBuilder: { _ in ["-e", perlProgram, escapedPidFile.path] },
+            onLine: { lines.append($0) }
+        )
+
+        try process.start()
+        let ready = await waitUntil {
+            lines.contains("parent-ready") && FileManager.default.fileExists(atPath: escapedPidFile.path)
+        }
+        #expect(ready)
+        if let pidString = try? String(contentsOf: escapedPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int32(pidString) {
+            escapedPID = parsed
+        }
+        let pid = try #require(escapedPID)
+
+        let clock = ContinuousClock()
+        let stopStart = clock.now
+        let stopTask = Task {
+            await process.stop()
+        }
+
+        // Temp config must be unlinked immediately after terminateAndReap, BEFORE readerDrainTimeout (250ms) completes.
+        let unlinkedWhileDraining = await waitUntil(timeout: .milliseconds(200), pollInterval: .milliseconds(10)) {
+            ((try? self.jsonFiles(in: tempDir)) ?? [tempDir]).isEmpty
+        }
+        #expect(unlinkedWhileDraining)
+
+        await stopTask.value
+        let stopElapsed = clock.now - stopStart
+
+        // stop() must return promptly after readerDrainTimeout instead of waiting 1.2s for the escaped grandchild's pipe EOF.
+        #expect(stopElapsed >= .milliseconds(200))
+        #expect(stopElapsed < .seconds(1))
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+        #expect(!process.isRunning())
+        // Escaped grandchild is still alive when stop() returns, then finishes later (testing safe late EOF).
+        #expect(Darwin.kill(pid, 0) == 0)
+
+        let lateEOFReached = await waitUntil(timeout: .seconds(5)) {
+            Darwin.kill(pid, 0) != 0 && errno == ESRCH
+        }
+        #expect(lateEOFReached)
+
+        // Also verify late EOF arriving AFTER PosixCoreProcess deinit does not crash or leak config.
+        let deinitPidFile = tempDir.appendingPathComponent("escaped-deinit.pid")
+        var deinitEscapedPID: pid_t?
+        defer {
+            if let pid = deinitEscapedPID, pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+        deinitEscapedPID = try await launchStopAndDropWithEscapedDescendant(
+            tempDir: tempDir,
+            pidFile: deinitPidFile,
+            perlProgram: perlProgram
+        )
+        let dPid = try #require(deinitEscapedPID)
+        let deinitLateEOFReached = await waitUntil(timeout: .seconds(5)) {
+            Darwin.kill(dPid, 0) != 0 && errno == ESRCH
+        }
+        #expect(deinitLateEOFReached)
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+    }
+
+    private func launchStopAndDropWithEscapedDescendant(
+        tempDir: URL,
+        pidFile: URL,
+        perlProgram: String
+    ) async throws -> pid_t {
+        let lines = LockedLines()
+        let process = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/usr/bin/perl",
+            configData: Data(#"{"secret":"escaped-deinit"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            gracefulTimeout: .milliseconds(80),
+            readerDrainTimeout: .milliseconds(120),
+            argumentsBuilder: { _ in ["-e", perlProgram, pidFile.path] },
+            onLine: { lines.append($0) }
+        )
+        try process.start()
+        let ready = await waitUntil {
+            lines.contains("parent-ready") && FileManager.default.fileExists(atPath: pidFile.path)
+        }
+        #expect(ready)
+        let pidString = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let escapedPID = try #require(Int32(pidString))
+        await process.stop()
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+        #expect(Darwin.kill(escapedPID, 0) == 0)
+        return escapedPID
+    }
+
+    @Test("concurrent stop() racing against start() during starting phase never leaks child process or temp config")
+    func concurrentStopDuringStartingDoesNotLeakChildOrConfig() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Case A: stop() wins during .starting before posix_spawn.
+        let spawnedPidFile = tempDir.appendingPathComponent("raced-child.pid")
+        let enteredBuilder = OSAllocatedUnfairLock(initialState: false)
+        let stopAttempted = DispatchSemaphore(value: 0)
+
+        let script = """
+        printf '%s\n' "$$" > '\(spawnedPidFile.path)'
+        sleep 10
+        """
+
+        let process = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/bin/sh",
+            configData: Data(#"{"secret":"race"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            argumentsBuilder: { _ in
+                enteredBuilder.withLock { $0 = true }
+                _ = stopAttempted.wait(timeout: .now() + .seconds(2))
+                return ["-c", script]
+            },
+            onLine: { _ in }
+        )
+
+        let startTask = Task.detached { () -> Error? in
+            do {
+                try process.start()
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        let gotToBuilder = await waitUntil(timeout: .seconds(2), pollInterval: .milliseconds(5)) {
+            enteredBuilder.withLock { $0 }
+        }
+        #expect(gotToBuilder)
+
+        let stopTask = Task {
+            await process.stop()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        stopAttempted.signal()
+
+        let startError = await startTask.value
+        await stopTask.value
+
+        #expect((startError as? CoreProcessError) == .cancelledByStop)
+        #expect(!process.isRunning())
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+
+        if let pidString = try? String(contentsOf: spawnedPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let leakedPID = Int32(pidString) {
+            _ = Darwin.kill(leakedPID, SIGKILL)
+            Issue.record("Child process \(leakedPID) was spawned and leaked despite concurrent stop()")
+        }
+
+        // Case B: stop() arrives immediately after posix_spawn, before transitioning to .running.
+        let postSpawnPidFile = tempDir.appendingPathComponent("post-spawn-raced.pid")
+        let enteredAfterSpawn = OSAllocatedUnfairLock(initialState: false)
+        let stopSignalledAfterSpawn = DispatchSemaphore(value: 0)
+        let postSpawnSignals = OSAllocatedUnfairLock(initialState: [(pid_t, Int32)]())
+
+        let postSpawnProcess = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/bin/sh",
+            configData: Data(#"{"secret":"post-spawn-race"}"#.utf8),
+            tempConfigDirectory: tempDir,
+            argumentsBuilder: { _ in
+                ["-c", "printf '%s\\n' \"$$\" > '\(postSpawnPidFile.path)'; sleep 10"]
+            },
+            afterSpawnHook: {
+                enteredAfterSpawn.withLock { $0 = true }
+                _ = stopSignalledAfterSpawn.wait(timeout: .now() + .seconds(2))
+            },
+            signalSender: { pid, sig in
+                postSpawnSignals.withLock { $0.append((pid, sig)) }
+                PosixCoreProcess.sendSignalToProcessGroup(pid: pid, signal: sig)
+            },
+            onLine: { _ in }
+        )
+
+        let postSpawnStartTask = Task.detached { () -> Error? in
+            do {
+                try postSpawnProcess.start()
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        let gotToAfterSpawn = await waitUntil(timeout: .seconds(2), pollInterval: .milliseconds(5)) {
+            enteredAfterSpawn.withLock { $0 }
+        }
+        #expect(gotToAfterSpawn)
+
+        let postSpawnStopTask = Task {
+            await postSpawnProcess.stop()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        stopSignalledAfterSpawn.signal()
+
+        let postSpawnError = await postSpawnStartTask.value
+        await postSpawnStopTask.value
+
+        #expect((postSpawnError as? CoreProcessError) == .cancelledByStop)
+        #expect(!postSpawnProcess.isRunning())
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+        let sentKillInPostSpawn = postSpawnSignals.withLock { $0.contains(where: { $0.1 == SIGKILL }) }
+        #expect(sentKillInPostSpawn)
+
+        if let pidString = try? String(contentsOf: postSpawnPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let spawnedPID = Int32(pidString) {
+            let dead = await waitUntil(timeout: .seconds(1)) {
+                Darwin.kill(spawnedPID, 0) != 0 && errno == ESRCH
+            }
+            if !dead {
+                _ = Darwin.kill(spawnedPID, SIGKILL)
+            }
+            #expect(dead)
+        }
+
+        // Case C: Unhooked concurrent start() / stop() stress iterations never leak a child process or config.
+        for iteration in 0..<20 {
+            let stressPidFile = tempDir.appendingPathComponent("stress-\(iteration).pid")
+            let stressProcess = PosixCoreProcess(
+                core: .singBox,
+                binaryPath: "/bin/sh",
+                configData: Data(#"{"secret":"stress"}"#.utf8),
+                tempConfigDirectory: tempDir,
+                gracefulTimeout: .milliseconds(100),
+                readerDrainTimeout: .milliseconds(100),
+                argumentsBuilder: { _ in
+                    ["-c", "printf '%s\\n' \"$$\" > '\(stressPidFile.path)'; sleep 10"]
+                },
+                onLine: { _ in }
+            )
+
+            let sStart = Task.detached {
+                try? stressProcess.start()
+            }
+            let sStop = Task.detached {
+                await stressProcess.stop()
+            }
+            _ = await sStart.value
+            _ = await sStop.value
+
+            #expect(!stressProcess.isRunning())
+            #expect(try jsonFiles(in: tempDir).isEmpty)
+            if let pidString = try? String(contentsOf: stressPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let pid = Int32(pidString) {
+                let dead = await waitUntil(timeout: .seconds(1)) {
+                    Darwin.kill(pid, 0) != 0 && errno == ESRCH
+                }
+                if !dead {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+                #expect(dead)
+            }
+        }
+    }
+
+    @Test("signalProcessGroup never signals after reapIfExitedLocked marks reaped = true")
+    func signalProcessGroupNeverSignalsAfterReapIfExitedLocked() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Deterministic verification: reapIfExitedLocked sets reaped = true; subsequent signal attempts send 0 signals.
+        let recordedSignals = OSAllocatedUnfairLock(initialState: [(pid_t, Int32)]())
+        let process = PosixCoreProcess(
+            core: .singBox,
+            binaryPath: "/bin/sh",
+            configData: Data("{}".utf8),
+            tempConfigDirectory: tempDir,
+            argumentsBuilder: { _ in ["-c", "exit 0"] },
+            signalSender: { pid, sig in
+                recordedSignals.withLock { $0.append((pid, sig)) }
+                PosixCoreProcess.sendSignalToProcessGroup(pid: pid, signal: sig)
+            },
+            onLine: { _ in }
+        )
+
+        try process.start()
+        let reaped = await waitUntil { process.reapIfExitedForTesting() }
+        #expect(reaped)
+        #expect(!process.isRunning())
+        #expect(process.exitCode() == 0)
+
+        #expect(!process.signalProcessGroupIfAliveForTesting(signal: SIGTERM))
+        #expect(!process.signalProcessGroupIfAliveForTesting(signal: SIGKILL))
+        await process.stop()
+
+        #expect(recordedSignals.withLock { $0.isEmpty })
+        #expect(try jsonFiles(in: tempDir).isEmpty)
+
+        // Concurrent stress: isRunning(), exitCode(), and stop() racing on quick-exiting processes
+        // must never invoke Darwin.kill after waitpid has reaped the child.
+        let signaledAfterReap = OSAllocatedUnfairLock(initialState: false)
+        for _ in 0..<25 {
+            let raceProcess = PosixCoreProcess(
+                core: .singBox,
+                binaryPath: "/bin/sh",
+                configData: Data("{}".utf8),
+                tempConfigDirectory: tempDir,
+                gracefulTimeout: .milliseconds(50),
+                readerDrainTimeout: .milliseconds(50),
+                argumentsBuilder: { _ in ["-c", "exit 0"] },
+                signalSender: { pid, sig in
+                    var info = siginfo_t()
+                    let check = Darwin.waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+                    if check != 0 {
+                        signaledAfterReap.withLock { $0 = true }
+                    }
+                    PosixCoreProcess.sendSignalToProcessGroup(pid: pid, signal: sig)
+                },
+                onLine: { _ in }
+            )
+
+            try raceProcess.start()
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for _ in 0..<20 {
+                        _ = raceProcess.isRunning()
+                        _ = raceProcess.exitCode()
+                        await Task.yield()
+                    }
+                }
+                group.addTask {
+                    await raceProcess.stop()
+                }
+            }
+            #expect(try jsonFiles(in: tempDir).isEmpty)
+        }
+
+        #expect(!signaledAfterReap.withLock { $0 })
     }
 }
 

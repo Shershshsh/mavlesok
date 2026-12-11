@@ -16,6 +16,7 @@ public protocol CoreProcessProtocol: AnyObject, Sendable {
 /// Errors thrown by `PosixCoreProcess` when preparing config files or spawning the core process.
 public enum CoreProcessError: Error, Equatable, Sendable, LocalizedError {
     case alreadyStarted
+    case cancelledByStop
     case configDirectoryFailed(path: String, detail: String)
     case configWriteFailed(errno: Int32, path: String)
     case pipeCreationFailed(errno: Int32)
@@ -26,6 +27,8 @@ public enum CoreProcessError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .alreadyStarted:
             return "Core process has already been started or stopped."
+        case .cancelledByStop:
+            return "Core process startup was cancelled by stop()."
         case .configDirectoryFailed(let path, let detail):
             return "Failed to create temporary config directory at '\(path)': \(detail)"
         case .configWriteFailed(let code, let path):
@@ -60,6 +63,9 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         var observer = CoreLogObserver()
         var accessLogParser: XrayAccessLogParser?
         var readersStarted: Bool = false
+        var activeReaders: Int = 0
+        var stopRequested: Bool = false
+        var startSettledContinuations: [CheckedContinuation<Void, Never>] = []
         var isStopping: Bool = false
         var didStop: Bool = false
         var stopContinuations: [CheckedContinuation<Void, Never>] = []
@@ -71,7 +77,10 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
     private let configData: Data
     private let tempConfigDirectory: URL
     private let gracefulTimeout: Duration
+    private let readerDrainTimeout: Duration
     private let argumentsBuilder: (@Sendable (String) -> [String])?
+    private let afterSpawnHook: (@Sendable () -> Void)?
+    private let signalSender: @Sendable (pid_t, Int32) -> Void
     private let onLine: @Sendable (String) -> Void
 
     private let stdoutQueue: DispatchQueue
@@ -80,13 +89,40 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
     private let readersGroup = DispatchGroup()
     private let stateLock: OSAllocatedUnfairLock<State>
 
-    public init(
+    public convenience init(
         core: CoreKind,
         binaryPath: String,
         configData: Data,
         tempConfigDirectory: URL,
         gracefulTimeout: Duration = .milliseconds(2500),
+        readerDrainTimeout: Duration = .milliseconds(500),
         argumentsBuilder: (@Sendable (String) -> [String])? = nil,
+        onLine: @Sendable @escaping (String) -> Void
+    ) {
+        self.init(
+            core: core,
+            binaryPath: binaryPath,
+            configData: configData,
+            tempConfigDirectory: tempConfigDirectory,
+            gracefulTimeout: gracefulTimeout,
+            readerDrainTimeout: readerDrainTimeout,
+            argumentsBuilder: argumentsBuilder,
+            afterSpawnHook: nil,
+            signalSender: Self.sendSignalToProcessGroup,
+            onLine: onLine
+        )
+    }
+
+    internal init(
+        core: CoreKind,
+        binaryPath: String,
+        configData: Data,
+        tempConfigDirectory: URL,
+        gracefulTimeout: Duration = .milliseconds(2500),
+        readerDrainTimeout: Duration = .milliseconds(500),
+        argumentsBuilder: (@Sendable (String) -> [String])? = nil,
+        afterSpawnHook: (@Sendable () -> Void)? = nil,
+        signalSender: @Sendable @escaping (pid_t, Int32) -> Void = PosixCoreProcess.sendSignalToProcessGroup,
         onLine: @Sendable @escaping (String) -> Void
     ) {
         self.core = core
@@ -94,7 +130,10 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         self.configData = configData
         self.tempConfigDirectory = tempConfigDirectory
         self.gracefulTimeout = gracefulTimeout
+        self.readerDrainTimeout = readerDrainTimeout
         self.argumentsBuilder = argumentsBuilder
+        self.afterSpawnHook = afterSpawnHook
+        self.signalSender = signalSender
         self.onLine = onLine
         self.stdoutQueue = DispatchQueue(label: "com.mavlessok.helper.core-process.stdout", qos: .userInitiated)
         self.stderrQueue = DispatchQueue(label: "com.mavlessok.helper.core-process.stderr", qos: .userInitiated)
@@ -107,15 +146,20 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
     }
 
     deinit {
-        let cleanup = stateLock.withLock { state -> (pid: pid_t, reaped: Bool, configURL: URL?) in
+        let cleanup = stateLock.withLock { state -> (pid: pid_t, shouldReap: Bool, configURL: URL?) in
             let url = state.tempConfigURL
             state.tempConfigURL = nil
-            let reaped = Self.reapIfExitedLocked(&state)
-            return (state.pid, reaped, url)
+            guard !state.reaped, state.pid > 0 else {
+                return (state.pid, false, url)
+            }
+            if state.activeReaders == 0, Self.reapIfExitedLocked(&state) {
+                return (state.pid, false, url)
+            }
+            Self.signalProcessGroupIfAliveLocked(&state, signal: SIGKILL, signalSender: signalSender)
+            return (state.pid, !state.reaped, url)
         }
 
-        if !cleanup.reaped && cleanup.pid > 0 {
-            Self.signalProcessGroup(pid: cleanup.pid, signal: SIGKILL)
+        if cleanup.shouldReap && cleanup.pid > 0 {
             var status: Int32 = 0
             while Darwin.waitpid(cleanup.pid, &status, 0) < 0 && errno == EINTR {}
         }
@@ -151,7 +195,7 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
 
     public func start() throws {
         let canStart = stateLock.withLock { state -> Bool in
-            guard state.phase == .idle && !state.didStop && !state.isStopping else {
+            guard state.phase == .idle && !state.didStop && !state.isStopping && !state.stopRequested else {
                 return false
             }
             state.phase = .starting
@@ -161,22 +205,28 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
             throw CoreProcessError.alreadyStarted
         }
 
-        var stdoutReadFD: Int32 = -1
-        var stdoutWriteFD: Int32 = -1
-        var stderrReadFD: Int32 = -1
-        var stderrWriteFD: Int32 = -1
-
-        defer {
-            if stdoutReadFD >= 0 { _ = Darwin.close(stdoutReadFD) }
-            if stdoutWriteFD >= 0 { _ = Darwin.close(stdoutWriteFD) }
-            if stderrReadFD >= 0 { _ = Darwin.close(stderrReadFD) }
-            if stderrWriteFD >= 0 { _ = Darwin.close(stderrWriteFD) }
-        }
+        var spawnedPIDForCleanup: pid_t = -1
 
         do {
+            var stdoutReadFD: Int32 = -1
+            var stdoutWriteFD: Int32 = -1
+            var stderrReadFD: Int32 = -1
+            var stderrWriteFD: Int32 = -1
+
+            defer {
+                if stdoutReadFD >= 0 { _ = Darwin.close(stdoutReadFD) }
+                if stdoutWriteFD >= 0 { _ = Darwin.close(stdoutWriteFD) }
+                if stderrReadFD >= 0 { _ = Darwin.close(stderrReadFD) }
+                if stderrWriteFD >= 0 { _ = Darwin.close(stderrWriteFD) }
+            }
+
             let configURL = try writeSecureTempConfig()
-            stateLock.withLock { state in
+            let cancelledAfterConfig = stateLock.withLock { state -> Bool in
                 state.tempConfigURL = configURL
+                return state.stopRequested
+            }
+            if cancelledAfterConfig {
+                throw CoreProcessError.cancelledByStop
             }
 
             var stdoutFDs: [Int32] = [-1, -1]
@@ -256,6 +306,10 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
             var cEnvp = Self.makeNullTerminatedCStringArray(envStrings)
             defer { Self.freeCStringArray(&cEnvp) }
 
+            if stateLock.withLock({ $0.stopRequested }) {
+                throw CoreProcessError.cancelledByStop
+            }
+
             var spawnedPID: pid_t = -1
             let spawnStatus = Darwin.posix_spawn(
                 &spawnedPID,
@@ -277,32 +331,67 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
                 throw CoreProcessError.spawnFailed(errno: code, binaryPath: binaryPath)
             }
 
+            afterSpawnHook?()
+
             let pid = spawnedPID
             let ownedStdoutReadFD = stdoutReadFD
-            stdoutReadFD = -1
             let ownedStderrReadFD = stderrReadFD
-            stderrReadFD = -1
 
-            readersGroup.enter()
-            readersGroup.enter()
+            enum TransitionResult {
+                case started([CheckedContinuation<Void, Never>])
+                case cancelledByStop
+            }
 
-            stateLock.withLock { state in
-                state.phase = .running
-                state.pid = pid
+            let transition = stateLock.withLock { state -> TransitionResult in
+                if state.stopRequested {
+                    signalSender(pid, SIGKILL)
+                    return .cancelledByStop
+                }
+                readersGroup.enter()
+                readersGroup.enter()
+                state.activeReaders = 2
                 state.readersStarted = true
+                state.pid = pid
+                state.phase = .running
+                let waiters = state.startSettledContinuations
+                state.startSettledContinuations.removeAll()
+                return .started(waiters)
             }
 
-            spawnReader(for: ownedStdoutReadFD, on: stdoutQueue)
-            spawnReader(for: ownedStderrReadFD, on: stderrQueue)
-        } catch {
-            let orphanedConfigURL = stateLock.withLock { state -> URL? in
-                state.phase = .failed
-                let url = state.tempConfigURL
-                state.tempConfigURL = nil
-                return url
+            switch transition {
+            case .cancelledByStop:
+                spawnedPIDForCleanup = pid
+                throw CoreProcessError.cancelledByStop
+
+            case .started(let waiters):
+                stdoutReadFD = -1
+                stderrReadFD = -1
+                spawnReader(for: ownedStdoutReadFD, on: stdoutQueue)
+                spawnReader(for: ownedStderrReadFD, on: stderrQueue)
+                for waiter in waiters {
+                    waiter.resume()
+                }
             }
-            if let orphanedConfigURL {
-                _ = Darwin.unlink(orphanedConfigURL.path)
+        } catch {
+            let reapedSpawnedChild = spawnedPIDForCleanup > 0
+            if reapedSpawnedChild {
+                var status: Int32 = 0
+                while Darwin.waitpid(spawnedPIDForCleanup, &status, 0) < 0 && errno == EINTR {}
+            }
+
+            unlinkTempConfig()
+
+            let waiters = stateLock.withLock { state -> [CheckedContinuation<Void, Never>] in
+                state.phase = .failed
+                if reapedSpawnedChild {
+                    state.reaped = true
+                }
+                let continuations = state.startSettledContinuations
+                state.startSettledContinuations.removeAll()
+                return continuations
+            }
+            for waiter in waiters {
+                waiter.resume()
             }
             throw error
         }
@@ -313,13 +402,20 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
             guard state.phase == .running else {
                 return false
             }
+            if state.isStopping {
+                return !Self.inspectExitedWithoutReapingLocked(&state)
+            }
             return !Self.reapIfExitedLocked(&state)
         }
     }
 
     public func exitCode() -> Int32? {
         stateLock.withLock { state in
-            _ = Self.reapIfExitedLocked(&state)
+            if state.isStopping {
+                _ = Self.inspectExitedWithoutReapingLocked(&state)
+            } else {
+                _ = Self.reapIfExitedLocked(&state)
+            }
             return state.cachedExitCode
         }
     }
@@ -333,73 +429,89 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
     }
 
     public func stop() async {
-        enum StopEntry {
+        enum StopAction {
             case alreadyDone
-            case waitForInFlight
+            case waitForStartToSettle
+            case waitForInFlightStop
             case runStop(pid: pid_t, alreadyReaped: Bool, readersStarted: Bool)
         }
 
-        let entry = stateLock.withLock { state -> StopEntry in
-            if state.didStop {
-                return .alreadyDone
+        while true {
+            let action = stateLock.withLock { state -> StopAction in
+                if state.didStop {
+                    return .alreadyDone
+                }
+                if state.phase == .starting {
+                    state.stopRequested = true
+                    return .waitForStartToSettle
+                }
+                if state.isStopping {
+                    return .waitForInFlightStop
+                }
+                state.isStopping = true
+                return .runStop(
+                    pid: state.pid,
+                    alreadyReaped: state.reaped,
+                    readersStarted: state.readersStarted
+                )
             }
-            if state.isStopping {
-                return .waitForInFlight
-            }
-            state.isStopping = true
-            let reaped = Self.reapIfExitedLocked(&state)
-            return .runStop(
-                pid: state.pid,
-                alreadyReaped: reaped,
-                readersStarted: state.readersStarted
-            )
-        }
 
-        switch entry {
-        case .alreadyDone:
-            return
+            switch action {
+            case .alreadyDone:
+                return
 
-        case .waitForInFlight:
-            await withCheckedContinuation { continuation in
-                let resumeNow = stateLock.withLock { state -> Bool in
-                    if state.didStop {
-                        return true
+            case .waitForStartToSettle:
+                await withCheckedContinuation { continuation in
+                    let settledNow = stateLock.withLock { state -> Bool in
+                        if state.phase != .starting {
+                            return true
+                        }
+                        state.startSettledContinuations.append(continuation)
+                        return false
                     }
-                    state.stopContinuations.append(continuation)
-                    return false
+                    if settledNow {
+                        continuation.resume()
+                    }
                 }
-                if resumeNow {
-                    continuation.resume()
+                continue
+
+            case .waitForInFlightStop:
+                await withCheckedContinuation { continuation in
+                    let resumeNow = stateLock.withLock { state -> Bool in
+                        if state.didStop {
+                            return true
+                        }
+                        state.stopContinuations.append(continuation)
+                        return false
+                    }
+                    if resumeNow {
+                        continuation.resume()
+                    }
                 }
-            }
+                return
 
-        case .runStop(let pid, let alreadyReaped, let readersStarted):
-            if !alreadyReaped && pid > 0 {
-                await terminateAndReap(pid: pid)
-            }
+            case .runStop(let pid, let alreadyReaped, let readersStarted):
+                if !alreadyReaped && pid > 0 {
+                    await terminateAndReap(pid: pid)
+                }
 
-            if readersStarted {
-                await waitForReadersCompletion()
-            }
+                unlinkTempConfig()
 
-            let configURL = stateLock.withLock { state -> URL? in
-                let url = state.tempConfigURL
-                state.tempConfigURL = nil
-                return url
-            }
-            if let configURL {
-                _ = Darwin.unlink(configURL.path)
-            }
+                if readersStarted {
+                    await waitForReadersCompletion(timeout: readerDrainTimeout)
+                }
 
-            let waiters = stateLock.withLock { state -> [CheckedContinuation<Void, Never>] in
-                state.isStopping = false
-                state.didStop = true
-                let continuations = state.stopContinuations
-                state.stopContinuations.removeAll()
-                return continuations
-            }
-            for waiter in waiters {
-                waiter.resume()
+                let waiters = stateLock.withLock { state -> [CheckedContinuation<Void, Never>] in
+                    state.isStopping = false
+                    state.didStop = true
+                    let continuations = state.stopContinuations
+                    state.stopContinuations.removeAll()
+                    return continuations
+                }
+                for waiter in waiters {
+                    waiter.resume()
+                }
+                return
             }
         }
     }
@@ -450,11 +562,31 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         return configURL
     }
 
+    private func unlinkTempConfig() {
+        let configURL = stateLock.withLock { state -> URL? in
+            let url = state.tempConfigURL
+            state.tempConfigURL = nil
+            return url
+        }
+        if let configURL {
+            _ = Darwin.unlink(configURL.path)
+        }
+    }
+
+    private func markReaderFinished() {
+        stateLock.withLock { state in
+            if state.activeReaders > 0 {
+                state.activeReaders -= 1
+            }
+        }
+    }
+
     private func spawnReader(for fd: Int32, on queue: DispatchQueue) {
         queue.async { [weak self, readersGroup] in
             defer {
                 _ = Darwin.close(fd)
                 readersGroup.leave()
+                self?.markReaderFinished()
             }
 
             var buffer = [UInt8](repeating: 0, count: 16_384)
@@ -519,25 +651,117 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
 
     // MARK: - Termination & Reaping
 
+    internal func reapIfExitedForTesting() -> Bool {
+        stateLock.withLock { state in
+            Self.reapIfExitedLocked(&state)
+        }
+    }
+
+    internal func signalProcessGroupIfAliveForTesting(signal: Int32) -> Bool {
+        stateLock.withLock { state in
+            Self.signalProcessGroupIfAliveLocked(&state, signal: signal, signalSender: signalSender)
+        }
+    }
+
     private func terminateAndReap(pid: pid_t) async {
-        Self.signalProcessGroup(pid: pid, signal: SIGTERM)
+        enum TerminationStep {
+            case alreadyFinished
+            case waitForGracefulExit
+        }
 
-        if isReapedLocked() {
+        let step = stateLock.withLock { state -> TerminationStep in
+            if Self.isProcessAndReadersDoneLocked(&state) {
+                _ = Self.reapIfExitedLocked(&state)
+                return .alreadyFinished
+            }
+            _ = Self.signalProcessGroupIfAliveLocked(&state, signal: SIGTERM, signalSender: signalSender)
+            return .waitForGracefulExit
+        }
+        if step == .alreadyFinished {
             return
         }
 
-        let exitedGracefully = await waitUntilReaped(timeout: gracefulTimeout, pollIntervalMs: 10)
+        let exitedGracefully = await waitForProcessAndReadersOrTimeout(
+            timeout: gracefulTimeout,
+            pollIntervalMs: 10
+        )
         if exitedGracefully {
+            stateLock.withLock { state in
+                _ = Self.reapIfExitedLocked(&state)
+            }
             return
         }
 
-        Self.signalProcessGroup(pid: pid, signal: SIGKILL)
-        _ = await waitUntilReaped(timeout: .seconds(5), pollIntervalMs: 2)
+        let sentKill = stateLock.withLock { state -> Bool in
+            Self.signalProcessGroupIfAliveLocked(&state, signal: SIGKILL, signalSender: signalSender)
+        }
+        if sentKill {
+            _ = await waitUntilReaped(timeout: .seconds(5), pollIntervalMs: 2)
+        } else {
+            stateLock.withLock { state in
+                _ = Self.reapIfExitedLocked(&state)
+            }
+        }
     }
 
     private func isReapedLocked() -> Bool {
         stateLock.withLock { state in
             Self.reapIfExitedLocked(&state)
+        }
+    }
+
+    private func isProcessAndReadersDoneLocked() -> Bool {
+        stateLock.withLock { state in
+            Self.isProcessAndReadersDoneLocked(&state)
+        }
+    }
+
+    private static func isProcessAndReadersDoneLocked(_ state: inout State) -> Bool {
+        let exited = state.reaped || inspectExitedWithoutReapingLocked(&state)
+        return exited && state.activeReaders == 0
+    }
+
+    private func waitForProcessAndReadersOrTimeout(timeout: Duration, pollIntervalMs: Int) async -> Bool {
+        if isProcessAndReadersDoneLocked() {
+            return true
+        }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        if clock.now >= deadline {
+            return isProcessAndReadersDoneLocked()
+        }
+
+        return await withCheckedContinuation { continuation in
+            reapQueue.async { [self] in
+                self.pollProcessAndReadersOnQueue(
+                    deadline: deadline,
+                    pollIntervalMs: pollIntervalMs,
+                    continuation: continuation
+                )
+            }
+        }
+    }
+
+    private func pollProcessAndReadersOnQueue(
+        deadline: ContinuousClock.Instant,
+        pollIntervalMs: Int,
+        continuation: CheckedContinuation<Bool, Never>
+    ) {
+        if isProcessAndReadersDoneLocked() {
+            continuation.resume(returning: true)
+            return
+        }
+        if ContinuousClock.now >= deadline {
+            continuation.resume(returning: isProcessAndReadersDoneLocked())
+            return
+        }
+        reapQueue.asyncAfter(deadline: .now() + .milliseconds(pollIntervalMs)) { [self] in
+            self.pollProcessAndReadersOnQueue(
+                deadline: deadline,
+                pollIntervalMs: pollIntervalMs,
+                continuation: continuation
+            )
         }
     }
 
@@ -585,15 +809,76 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         }
     }
 
-    private func waitForReadersCompletion() async {
-        await withCheckedContinuation { continuation in
-            readersGroup.notify(queue: reapQueue) {
+    private func waitForReadersCompletion(timeout: Duration) async {
+        if stateLock.withLock({ $0.activeReaders == 0 }) || timeout <= .zero {
+            return
+        }
+
+        let pendingContinuation = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if stateLock.withLock({ $0.activeReaders == 0 }) {
                 continuation.resume()
+                return
+            }
+
+            pendingContinuation.withLock { $0 = continuation }
+
+            let timeoutTask = Task {
+                try? await Task.sleep(for: timeout)
+                let cont = pendingContinuation.withLock { box -> CheckedContinuation<Void, Never>? in
+                    let current = box
+                    box = nil
+                    return current
+                }
+                cont?.resume()
+            }
+
+            readersGroup.notify(queue: reapQueue) {
+                timeoutTask.cancel()
+                let cont = pendingContinuation.withLock { box -> CheckedContinuation<Void, Never>? in
+                    let current = box
+                    box = nil
+                    return current
+                }
+                cont?.resume()
             }
         }
     }
 
     // MARK: - POSIX Helpers
+
+    @discardableResult
+    private static func inspectExitedWithoutReapingLocked(_ state: inout State) -> Bool {
+        if state.reaped {
+            return true
+        }
+        guard state.pid > 0 else {
+            return false
+        }
+
+        var info = siginfo_t()
+        while true {
+            info = siginfo_t()
+            let result = Darwin.waitid(P_PID, id_t(state.pid), &info, WEXITED | WNOHANG | WNOWAIT)
+            if result == 0 {
+                guard info.si_pid == state.pid else {
+                    return false
+                }
+                state.cachedExitCode = decodeWaitidStatus(code: info.si_code, status: info.si_status)
+                state.phase = .exited
+                return true
+            }
+            if errno == EINTR {
+                continue
+            }
+            state.reaped = true
+            if state.cachedExitCode == nil {
+                state.cachedExitCode = -1
+            }
+            state.phase = .exited
+            return true
+        }
+    }
 
     @discardableResult
     private static func reapIfExitedLocked(_ state: inout State) -> Bool {
@@ -629,6 +914,17 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         }
     }
 
+    private static func decodeWaitidStatus(code: Int32, status: Int32) -> Int32 {
+        switch code {
+        case CLD_EXITED:
+            return status & 0xFF
+        case CLD_KILLED, CLD_DUMPED:
+            return 128 + status
+        default:
+            return 1
+        }
+    }
+
     private static func decodeExitStatus(_ status: Int32) -> Int32 {
         let low7 = status & 0x7F
         if low7 == 0 {
@@ -640,7 +936,39 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         return 1
     }
 
-    private static func signalProcessGroup(pid: pid_t, signal: Int32) {
+    @discardableResult
+    private static func signalProcessGroupIfAliveLocked(
+        _ state: inout State,
+        signal: Int32,
+        signalSender: (pid_t, Int32) -> Void
+    ) -> Bool {
+        guard !state.reaped, state.pid > 0 else {
+            return false
+        }
+
+        if state.activeReaders > 0 {
+            if !inspectExitedWithoutReapingLocked(&state) {
+                signalSender(state.pid, signal)
+                return true
+            }
+            if state.reaped {
+                return false
+            }
+            if state.activeReaders > 0 {
+                signalSender(state.pid, signal)
+                return true
+            }
+        }
+
+        if reapIfExitedLocked(&state) {
+            return false
+        }
+
+        signalSender(state.pid, signal)
+        return true
+    }
+
+    internal static func sendSignalToProcessGroup(pid: pid_t, signal: Int32) {
         guard pid > 0 else { return }
         if Darwin.kill(-pid, signal) != 0 {
             _ = Darwin.kill(pid, signal)
