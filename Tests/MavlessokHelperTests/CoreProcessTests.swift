@@ -423,34 +423,47 @@ struct CoreProcessTests {
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // Case A: Direct child traps TERM and exits 0 immediately, leaving grandchild in -pid ignoring TERM.
+        // Case A: Direct child catches TERM and exits 0 immediately, leaving a true forked
+        // same-PGID grandchild ignoring TERM and holding stdout/stderr open for 30s.
         let grandchildPidFile = tempDir.appendingPathComponent("grandchild-a.pid")
         let lines = LockedLines()
-        let scriptA = """
-        trap 'exit 0' TERM
-        (
-          trap '' TERM
-          printf '%s\n' "$$" > '\(grandchildPidFile.path)'
-          printf 'grandchild-ready\n'
-          sleep 4
-        ) &
-        wait
+        let perlCaseA = """
+        my $parent_pid = $$;
+        my $child = fork();
+        die "fork failed" unless defined $child;
+        if ($child == 0) {
+            $SIG{TERM} = 'IGNORE';
+            $|=1;
+            open my $fh, ">", $ARGV[0] or die $!;
+            print $fh "$parent_pid:$$";
+            close $fh;
+            print "grandchild-ready\\n";
+            select(undef, undef, undef, 30.0);
+            exit 0;
+        }
+        $SIG{TERM} = sub { exit 0; };
+        select(undef, undef, undef, 30.0);
         """
 
-        var recordedGrandchildPID: pid_t?
+        var recordedDirectA: pid_t?
+        var recordedGrandchildA: pid_t?
         defer {
-            if let pid = recordedGrandchildPID, pid > 0 {
+            if let direct = recordedDirectA, direct > 0 {
+                _ = Darwin.kill(-direct, SIGKILL)
+            }
+            if let pid = recordedGrandchildA, pid > 0 {
                 _ = Darwin.kill(pid, SIGKILL)
             }
         }
 
         let processA = PosixCoreProcess(
             core: .singBox,
-            binaryPath: "/bin/sh",
+            binaryPath: "/usr/bin/perl",
             configData: Data(#"{"secret":"grandchild-a"}"#.utf8),
             tempConfigDirectory: tempDir,
             gracefulTimeout: .milliseconds(200),
-            argumentsBuilder: { _ in ["-c", scriptA] },
+            readerDrainTimeout: .seconds(5),
+            argumentsBuilder: { _ in ["-e", perlCaseA, grandchildPidFile.path] },
             onLine: { lines.append($0) }
         )
 
@@ -459,52 +472,74 @@ struct CoreProcessTests {
             lines.contains("grandchild-ready") && FileManager.default.fileExists(atPath: grandchildPidFile.path)
         }
         #expect(readyA)
-        if let pidString = try? String(contentsOf: grandchildPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let parsed = Int32(pidString) {
-            recordedGrandchildPID = parsed
-        }
-        let pidA = try #require(recordedGrandchildPID)
+        let partsA = try String(contentsOf: grandchildPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":")
+            .compactMap { Int32($0) }
+        #expect(partsA.count == 2)
+        let directPidA = try #require(partsA.first)
+        let grandchildPidA = try #require(partsA.last)
+        recordedDirectA = directPidA
+        recordedGrandchildA = grandchildPidA
+        #expect(grandchildPidA != directPidA)
+        #expect(Darwin.kill(grandchildPidA, 0) == 0)
 
         let clock = ContinuousClock()
         let stopStartA = clock.now
         await processA.stop()
         let elapsedA = clock.now - stopStartA
 
+        // With readerDrainTimeout == 5s and a 30s grandchild sleep, stop() can only finish < 2s
+        // if SIGKILL actually killed the same-PGID grandchild and closed the pipe.
+        #expect(elapsedA >= .milliseconds(150))
         #expect(elapsedA < .seconds(2))
         #expect(!processA.isRunning())
+        #expect(processA.exitCode() == 0)
         #expect(try jsonFiles(in: tempDir).isEmpty)
         let grandchildDead = await waitUntil(timeout: .seconds(1)) {
-            Darwin.kill(pidA, 0) != 0 && errno == ESRCH
+            Darwin.kill(grandchildPidA, 0) == -1 && errno == ESRCH
         }
         #expect(grandchildDead)
 
-        // Case B: Direct child exits naturally before stop() while same-PGID grandchild holds pipe open.
+        // Case B: Direct child forks same-PGID grandchild holding pipes & ignoring TERM, then exits 0 naturally before stop().
         let naturalPidFile = tempDir.appendingPathComponent("grandchild-b.pid")
         let linesB = LockedLines()
-        let scriptB = """
-        (
-          trap '' TERM
-          printf '%s\n' "$$" > '\(naturalPidFile.path)'
-          printf 'natural-grandchild-ready\n'
-          sleep 4
-        ) &
-        exit 0
+        let perlCaseB = """
+        my $parent_pid = $$;
+        my $child = fork();
+        die "fork failed" unless defined $child;
+        if ($child == 0) {
+            $SIG{TERM} = 'IGNORE';
+            $|=1;
+            open my $fh, ">", $ARGV[0] or die $!;
+            print $fh "$parent_pid:$$";
+            close $fh;
+            print "natural-grandchild-ready\\n";
+            select(undef, undef, undef, 30.0);
+            exit 0;
+        }
+        exit 0;
         """
 
-        var recordedNaturalPID: pid_t?
+        var recordedDirectB: pid_t?
+        var recordedGrandchildB: pid_t?
         defer {
-            if let pid = recordedNaturalPID, pid > 0 {
+            if let direct = recordedDirectB, direct > 0 {
+                _ = Darwin.kill(-direct, SIGKILL)
+            }
+            if let pid = recordedGrandchildB, pid > 0 {
                 _ = Darwin.kill(pid, SIGKILL)
             }
         }
 
         let processB = PosixCoreProcess(
             core: .singBox,
-            binaryPath: "/bin/sh",
+            binaryPath: "/usr/bin/perl",
             configData: Data(#"{"secret":"grandchild-b"}"#.utf8),
             tempConfigDirectory: tempDir,
             gracefulTimeout: .milliseconds(200),
-            argumentsBuilder: { _ in ["-c", scriptB] },
+            readerDrainTimeout: .seconds(5),
+            argumentsBuilder: { _ in ["-e", perlCaseB, naturalPidFile.path] },
             onLine: { linesB.append($0) }
         )
 
@@ -513,11 +548,17 @@ struct CoreProcessTests {
             linesB.contains("natural-grandchild-ready") && FileManager.default.fileExists(atPath: naturalPidFile.path)
         }
         #expect(readyB)
-        if let pidString = try? String(contentsOf: naturalPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let parsed = Int32(pidString) {
-            recordedNaturalPID = parsed
-        }
-        let pidB = try #require(recordedNaturalPID)
+        let partsB = try String(contentsOf: naturalPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":")
+            .compactMap { Int32($0) }
+        #expect(partsB.count == 2)
+        let directPidB = try #require(partsB.first)
+        let grandchildPidB = try #require(partsB.last)
+        recordedDirectB = directPidB
+        recordedGrandchildB = grandchildPidB
+        #expect(grandchildPidB != directPidB)
+        #expect(Darwin.kill(grandchildPidB, 0) == 0)
 
         // Give direct child a brief moment to exit naturally before stop() (without calling isRunning()).
         try await Task.sleep(for: .milliseconds(50))
@@ -526,11 +567,13 @@ struct CoreProcessTests {
         await processB.stop()
         let elapsedB = clock.now - stopStartB
 
+        #expect(elapsedB >= .milliseconds(150))
         #expect(elapsedB < .seconds(2))
         #expect(!processB.isRunning())
+        #expect(processB.exitCode() == 0)
         #expect(try jsonFiles(in: tempDir).isEmpty)
         let naturalGrandchildDead = await waitUntil(timeout: .seconds(1)) {
-            Darwin.kill(pidB, 0) != 0 && errno == ESRCH
+            Darwin.kill(grandchildPidB, 0) == -1 && errno == ESRCH
         }
         #expect(naturalGrandchildDead)
     }
