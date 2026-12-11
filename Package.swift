@@ -10,6 +10,10 @@ let package = Package(
         .library(
             name: "MavlessokCore",
             targets: ["MavlessokCore"]
+        ),
+        .library(
+            name: "MavlessokHelperKit",
+            targets: ["MavlessokHelperKit"]
         )
     ],
     targets: [
@@ -19,9 +23,17 @@ let package = Package(
                 .process("Resources")
             ]
         ),
+        .target(
+            name: "MavlessokHelperKit",
+            dependencies: ["MavlessokCore"]
+        ),
         .testTarget(
             name: "MavlessokCoreTests",
             dependencies: ["MavlessokCore"]
+        ),
+        .testTarget(
+            name: "MavlessokHelperTests",
+            dependencies: ["MavlessokHelperKit", "MavlessokCore"]
         )
     ]
 )
