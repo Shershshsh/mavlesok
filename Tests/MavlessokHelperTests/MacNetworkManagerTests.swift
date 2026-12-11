@@ -367,9 +367,9 @@ struct MacNetworkManagerTests {
         ])
     }
 
-    @Test("applyTunDNS for sing-box checks scutil --dns, skips redundant setdnsservers when auto_route configured utun DNS, and respects strategy override")
+    @Test("applyTunDNS for sing-box checks unscoped scutil --dns, rejects unrelated utun or Scoped-only resolvers, and respects strategy override")
     func applyTunDNSForSingBoxDifferentiatesScutilStateAndStrategy() async throws {
-        // Case 1: scutil --dns already shows a utun resolver -> records original DNS, skips networksetup -setdnsservers.
+        // Case 1: unscoped DNS configuration resolver already uses 172.28.240.2 -> records original DNS, skips -setdnsservers.
         do {
             let dir = try makeTempDirectory()
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -392,11 +392,18 @@ struct MacNetworkManagerTests {
                     return (0, "1.0.0.1\n", "")
                 case ("/usr/sbin/scutil", ["--dns"]):
                     return (0, """
-                    DNS configuration (for scoped queries)
+                    DNS configuration
 
                     resolver #1
                       nameserver[0] : 172.28.240.2
                       if_index : 24 (utun99)
+                      flags    : Request A records
+
+                    DNS configuration (for scoped queries)
+
+                    resolver #1
+                      nameserver[0] : 192.168.1.1
+                      if_index : 11 (en0)
                       flags    : Scoped, Request A records
                     """, "")
                 default:
@@ -453,7 +460,108 @@ struct MacNetworkManagerTests {
             )))
         }
 
-        // Case 3: .alwaysSetViaNetworksetup overrides scutil --dns check and still calls -setdnsservers.
+        // Case 3: unrelated utun3 (e.g. Tailscale 100.100.100.100) in DNS configuration must NOT suppress -setdnsservers.
+        do {
+            let dir = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let journal = DnsRestoreJournal(fileURL: dir.appendingPathComponent("dns-restore.json"))
+
+            let executor = MockCommandExecutor { executable, arguments, _ in
+                switch (executable, arguments) {
+                case ("/sbin/route", ["-n", "get", "default"]):
+                    return (0, "  interface: utun99\n", "")
+                case ("/usr/sbin/netstat", ["-rn", "-f", "inet"]):
+                    return (0, """
+                    Internet:
+                    Destination        Gateway            Flags               Netif Expire
+                    default            link#24            UCSg              utun99
+                    default            192.168.1.1        UGScg                 en0
+                    """, "")
+                case ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]):
+                    return (0, "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", "")
+                case ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]):
+                    return (0, "1.0.0.1\n", "")
+                case ("/usr/sbin/scutil", ["--dns"]):
+                    return (0, """
+                    DNS configuration
+
+                    resolver #1
+                      nameserver[0] : 100.100.100.100
+                      if_index : 12 (utun3)
+                      flags    : Request A records
+                    """, "")
+                case ("/usr/sbin/networksetup", ["-setdnsservers", "Wi-Fi", "172.28.240.2"]):
+                    return (0, "", "")
+                default:
+                    return (1, "", "unexpected")
+                }
+            }
+
+            let manager = MacNetworkManager(journal: journal, executor: executor, singBoxDNSStrategy: .automatic)
+            _ = try await manager.applyTunDNS("172.28.240.2", core: .singBox)
+
+            let calls = await executor.recordedInvocations()
+            #expect(calls.contains(.init(
+                executable: "/usr/sbin/networksetup",
+                arguments: ["-setdnsservers", "Wi-Fi", "172.28.240.2"]
+            )))
+        }
+
+        // Case 4: Scoped-only utun99 resolver with global resolver #1 still on en0 (192.168.1.1) MUST trigger -setdnsservers.
+        do {
+            let dir = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let journal = DnsRestoreJournal(fileURL: dir.appendingPathComponent("dns-restore.json"))
+
+            let executor = MockCommandExecutor { executable, arguments, _ in
+                switch (executable, arguments) {
+                case ("/sbin/route", ["-n", "get", "default"]):
+                    return (0, "  interface: utun99\n", "")
+                case ("/usr/sbin/netstat", ["-rn", "-f", "inet"]):
+                    return (0, """
+                    Internet:
+                    Destination        Gateway            Flags               Netif Expire
+                    default            link#24            UCSg              utun99
+                    default            192.168.1.1        UGScg                 en0
+                    """, "")
+                case ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]):
+                    return (0, "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", "")
+                case ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]):
+                    return (0, "1.0.0.1\n", "")
+                case ("/usr/sbin/scutil", ["--dns"]):
+                    return (0, """
+                    DNS configuration
+
+                    resolver #1
+                      nameserver[0] : 192.168.1.1
+                      if_index : 11 (en0)
+                      flags    : Request A records
+
+                    DNS configuration (for scoped queries)
+
+                    resolver #1
+                      nameserver[0] : 172.28.240.2
+                      if_index : 24 (utun99)
+                      flags    : Scoped, Request A records
+                    """, "")
+                case ("/usr/sbin/networksetup", ["-setdnsservers", "Wi-Fi", "172.28.240.2"]):
+                    return (0, "", "")
+                default:
+                    return (1, "", "unexpected")
+                }
+            }
+
+            let manager = MacNetworkManager(journal: journal, executor: executor, singBoxDNSStrategy: .automatic)
+            _ = try await manager.applyTunDNS("172.28.240.2", core: .singBox)
+
+            let calls = await executor.recordedInvocations()
+            #expect(calls.contains(.init(
+                executable: "/usr/sbin/networksetup",
+                arguments: ["-setdnsservers", "Wi-Fi", "172.28.240.2"]
+            )))
+        }
+
+        // Case 5: .alwaysSetViaNetworksetup overrides scutil --dns check and still calls -setdnsservers.
         do {
             let dir = try makeTempDirectory()
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -520,7 +628,7 @@ struct MacNetworkManagerTests {
 
                     resolver #2
                       domain   : corp.internal
-                      nameserver[0] : 10.0.0.2
+                      nameserver[0] : 172.28.240.2
                       if_index : 12 (utun3)
                     """, "")
                 case ("/usr/sbin/networksetup", ["-setdnsservers", "Wi-Fi", "172.28.240.2"]):
@@ -592,6 +700,31 @@ struct MacNetworkManagerTests {
             }
             #expect(await manager.detectPhysicalMTU(excludingUtun: nil) == 1400)
         }
+
+        // 4. Direct boundary checks for scutilHasConfiguredTunDNS.
+        #expect(!MacNetworkManager.scutilHasConfiguredTunDNS("""
+        DNS configuration
+
+        resolver #1
+          nameserver[0] : 172.28.240.2
+          flags    : Scoped, Request A records
+        """, dnsIP: "172.28.240.2"))
+
+        #expect(!MacNetworkManager.scutilHasConfiguredTunDNS("""
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          nameserver[0] : 172.28.240.2
+          if_index : 24 (utun99)
+        """, dnsIP: "172.28.240.2"))
+
+        #expect(!MacNetworkManager.scutilHasConfiguredTunDNS("""
+        DNS configuration
+
+        resolver #1
+          options  : mdns
+          nameserver[0] : 172.28.240.2
+        """, dnsIP: "172.28.240.2"))
     }
 
     // MARK: - ProcessCommandExecutor

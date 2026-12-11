@@ -591,53 +591,59 @@ public final class MacNetworkManager: NetworkControlling {
         return result
     }
 
-    /// Parses `scutil --dns` output to detect whether a global or `utun`-scoped resolver
-    /// already directs DNS through the tunnel (ignoring `.local`/`.arpa` mDNS resolvers).
+    /// Parses `scutil --dns` output to detect whether an unscoped global resolver in
+    /// `DNS configuration` already points to `dnsIP` (ignoring `Scoped`, mDNS, and split-domain resolvers).
     internal static func scutilHasConfiguredTunDNS(_ output: String, dnsIP: String) -> Bool {
         struct ResolverBlock {
             var domain: String?
             var options: String?
+            var flags: String?
             var nameservers: [String] = []
-            var interfaceName: String?
 
-            func isActiveTunResolver(matchingDNSIP dnsIP: String) -> Bool {
+            func isActiveUnscopedTunResolver(matchingDNSIP dnsIP: String) -> Bool {
                 if let options, options.lowercased().contains("mdns") {
                     return false
                 }
-                if let domain, domain != "." {
+                if let flags, flags.lowercased().contains("scoped") {
                     return false
                 }
-                guard !nameservers.isEmpty else {
+                if let domain, !domain.isEmpty, domain != "." {
                     return false
                 }
-                if nameservers.contains(dnsIP) {
-                    return true
-                }
-                if let interfaceName, interfaceName.hasPrefix("utun") {
-                    return true
-                }
-                return false
+                return nameservers.contains(dnsIP)
             }
         }
 
+        var inScopedSection = false
         var current: ResolverBlock?
 
         func commitCurrent() -> Bool {
             defer { current = nil }
-            return current?.isActiveTunResolver(matchingDNSIP: dnsIP) == true
+            guard !inScopedSection else { return false }
+            return current?.isActiveUnscopedTunResolver(matchingDNSIP: dnsIP) == true
         }
 
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("DNS configuration") {
+                if commitCurrent() {
+                    return true
+                }
+                inScopedSection = (trimmed != "DNS configuration")
+                continue
+            }
+
             if trimmed.hasPrefix("resolver #") {
                 if commitCurrent() {
                     return true
                 }
-                current = ResolverBlock()
+                if !inScopedSection {
+                    current = ResolverBlock()
+                }
                 continue
             }
 
-            guard current != nil, let colonIndex = trimmed.firstIndex(of: ":") else {
+            guard !inScopedSection, current != nil, let colonIndex = trimmed.firstIndex(of: ":") else {
                 continue
             }
 
@@ -651,19 +657,11 @@ public final class MacNetworkManager: NetworkControlling {
                 current?.domain = value
             } else if key == "options" {
                 current?.options = value
+            } else if key == "flags" {
+                current?.flags = value
             } else if key.hasPrefix("nameserver[") {
                 if !value.isEmpty {
                     current?.nameservers.append(value)
-                }
-            } else if key == "if_index",
-                      let openParen = value.firstIndex(of: "("),
-                      let closeParen = value[openParen...].firstIndex(of: ")"),
-                      closeParen > value.index(after: openParen)
-            {
-                let iface = value[value.index(after: openParen)..<closeParen]
-                    .trimmingCharacters(in: .whitespaces)
-                if !iface.isEmpty {
-                    current?.interfaceName = iface
                 }
             }
         }
