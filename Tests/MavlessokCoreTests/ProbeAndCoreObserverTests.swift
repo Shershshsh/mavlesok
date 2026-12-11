@@ -387,7 +387,7 @@ struct ProbeAndCoreObserverTests {
         #expect(signals.ready)
         #expect(signals.fatal == nil)
 
-        let exitResult = runner.terminateGracefully(timeout: .seconds(2.5))
+        let exitResult = try #require(runner.terminateGracefully(timeout: .seconds(2.5)))
         #expect(!exitResult.usedSigKill)
         #expect(exitResult.reason == .exit && exitResult.status == 0)
     }
@@ -443,7 +443,7 @@ struct ProbeAndCoreObserverTests {
         #expect(signals.ready)
         #expect(signals.fatal == nil)
 
-        let exitResult = runner.terminateGracefully(timeout: .seconds(2.5))
+        let exitResult = try #require(runner.terminateGracefully(timeout: .seconds(2.5)))
         #expect(!exitResult.usedSigKill)
         let cleanExit = (exitResult.reason == .exit && exitResult.status == 0)
             || (exitResult.reason == .uncaughtSignal && exitResult.status == SIGTERM)
@@ -472,11 +472,66 @@ struct ProbeAndCoreObserverTests {
         #expect(fiveHundredMsOutcome == .proxy)
     }
 
+    @Test("LiveCoreRunner.terminateGracefully does not crash when process was never launched or start() fails")
+    func liveCoreRunnerTerminateWithoutLaunchDoesNotCrash() throws {
+        let missingBinary = URL(fileURLWithPath: "/nonexistent/mavlessok-missing-core-\(UUID().uuidString)")
+        let runner = LiveCoreRunner(
+            core: .singBox,
+            executable: missingBinary,
+            arguments: ["run"]
+        )
+        defer {
+            runner.terminateGracefully()
+        }
+
+        // Before start() is called, terminateGracefully must be a safe no-op returning nil.
+        #expect(runner.terminateGracefully() == nil)
+
+        // When process.run() throws, deferred terminateGracefully() must not raise NSInvalidArgumentException.
+        #expect(throws: Error.self) {
+            try runner.start()
+        }
+        #expect(runner.terminateGracefully() == nil)
+    }
+
+    @Test("LoopbackAcceptListener.cancelAccept wakes blocked acceptOnceAndRead promptly before close")
+    func loopbackAcceptListenerCancelWakesBlockedAcceptBeforeClose() async throws {
+        let listener = try LoopbackAcceptListener()
+        defer { listener.close() }
+
+        let clock = ContinuousClock()
+        let startTime = clock.now
+        let payload: Data? = await withTaskGroup(of: Data?.self) { group in
+            group.addTask {
+                await withTaskCancellationHandler {
+                    await runBlockingNonThrowing {
+                        listener.acceptOnceAndRead(timeoutMs: 5_000)
+                    }
+                } onCancel: {
+                    listener.cancelAccept()
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+            group.cancelAll()
+            return await group.next() ?? nil
+        }
+        let elapsed = clock.now - startTime
+
+        #expect(payload == nil)
+        #expect(elapsed < .seconds(2))
+    }
+
     // MARK: - Test Helpers
 
     private enum SniffRouteOutcome: Equatable {
         case proxy
         case direct
+    }
+
+    private enum SniffTaskEvent: Sendable {
+        case proxy(Data?)
+        case direct(Data?)
+        case clientSent
     }
 
     private func runDelayedSniffRoutingScenario(
@@ -564,25 +619,60 @@ struct ProbeAndCoreObserverTests {
         let signals = try await runner.waitForReady(timeout: .seconds(5))
         #expect(signals.ready)
 
-        let proxyAcceptTask = Task.detached {
-            proxyListener.acceptOnceAndRead(timeoutMs: 3_000)
-        }
-        let directAcceptTask = Task.detached {
-            directListener.acceptOnceAndRead(timeoutMs: 3_000)
-        }
-
         let clientHello = makeTLSClientHello(serverName: "delayed.example.com")
-        try await Task.detached {
-            try sendDelayedTLSClientHelloViaSOCKS5(
-                socksPort: socksPort,
-                targetIPv4: (198, 51, 100, 1),
-                targetPort: 443,
-                delayMs: clientHelloDelayMs,
-                payload: clientHello
-            )
-        }.value
+        let (proxyPayload, directPayload): (Data?, Data?) = try await withThrowingTaskGroup(of: SniffTaskEvent.self) { group in
+            group.addTask {
+                await withTaskCancellationHandler {
+                    await runBlockingNonThrowing {
+                        .proxy(proxyListener.acceptOnceAndRead(timeoutMs: 3_000))
+                    }
+                } onCancel: {
+                    proxyListener.cancelAccept()
+                }
+            }
+            group.addTask {
+                await withTaskCancellationHandler {
+                    await runBlockingNonThrowing {
+                        .direct(directListener.acceptOnceAndRead(timeoutMs: 3_000))
+                    }
+                } onCancel: {
+                    directListener.cancelAccept()
+                }
+            }
+            group.addTask {
+                try await runBlocking {
+                    try sendDelayedTLSClientHelloViaSOCKS5(
+                        socksPort: socksPort,
+                        targetIPv4: (198, 51, 100, 1),
+                        targetPort: 443,
+                        delayMs: clientHelloDelayMs,
+                        payload: clientHello
+                    )
+                    return .clientSent
+                }
+            }
 
-        let (proxyPayload, directPayload) = await (proxyAcceptTask.value, directAcceptTask.value)
+            var proxyResult: Data?
+            var directResult: Data?
+            do {
+                for try await event in group {
+                    switch event {
+                    case .proxy(let data):
+                        proxyResult = data
+                    case .direct(let data):
+                        directResult = data
+                    case .clientSent:
+                        break
+                    }
+                }
+            } catch {
+                group.cancelAll()
+                proxyListener.cancelAccept()
+                directListener.cancelAccept()
+                throw error
+            }
+            return (proxyResult, directResult)
+        }
 
         if let proxyPayload, directPayload == nil {
             #expect(proxyPayload.starts(with: [0x16, 0x03, 0x01]))
@@ -732,9 +822,36 @@ private func allocateEphemeralLoopbackPort() throws -> UInt16 {
     return UInt16(bigEndian: boundAddr.sin_port)
 }
 
+private func runBlocking<T: Sendable>(
+    _ work: @Sendable @escaping () throws -> T
+) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                continuation.resume(returning: try work())
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+}
+
+private func runBlockingNonThrowing<T: Sendable>(
+    _ work: @Sendable @escaping () -> T
+) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            continuation.resume(returning: work())
+        }
+    }
+}
+
 private final class LoopbackAcceptListener: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32
+    private var wakeReadFD: Int32
+    private var wakeWriteFD: Int32
+    private var cancelled = false
     let port: UInt16
 
     init() throws {
@@ -742,6 +859,7 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
         guard socketFD >= 0 else {
             throw TestHarnessError.socketFailure("socket", errno)
         }
+        _ = Darwin.fcntl(socketFD, F_SETFD, FD_CLOEXEC)
 
         var reuse: Int32 = 1
         _ = Darwin.setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
@@ -782,17 +900,52 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
             throw TestHarnessError.socketFailure("getsockname", err)
         }
 
+        var pipeFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&pipeFDs) == 0 else {
+            let err = errno
+            Darwin.close(socketFD)
+            throw TestHarnessError.socketFailure("pipe", err)
+        }
+        _ = Darwin.fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+        let writeFlags = Darwin.fcntl(pipeFDs[1], F_GETFL, 0)
+        if writeFlags >= 0 {
+            _ = Darwin.fcntl(pipeFDs[1], F_SETFL, writeFlags | O_NONBLOCK)
+        }
+
         self.fd = socketFD
+        self.wakeReadFD = pipeFDs[0]
+        self.wakeWriteFD = pipeFDs[1]
         self.port = UInt16(bigEndian: boundAddr.sin_port)
     }
 
-    func acceptOnceAndRead(timeoutMs: Int32) -> Data? {
-        let listeningFD: Int32 = lock.withLock { fd }
-        guard listeningFD >= 0 else { return nil }
+    func cancelAccept() {
+        let writeFD: Int32 = lock.withLock {
+            cancelled = true
+            return wakeWriteFD
+        }
+        if writeFD >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(writeFD, &byte, 1)
+        }
+    }
 
-        var pfd = pollfd(fd: listeningFD, events: Int16(POLLIN), revents: 0)
-        let pollRes = Darwin.poll(&pfd, 1, timeoutMs)
-        guard pollRes > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
+    func acceptOnceAndRead(timeoutMs: Int32) -> Data? {
+        let (listeningFD, wakeFD, wasCancelled) = lock.withLock { (fd, wakeReadFD, cancelled) }
+        guard listeningFD >= 0, wakeFD >= 0, !wasCancelled else { return nil }
+
+        var pfds = [
+            pollfd(fd: listeningFD, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)
+        ]
+        let pollRes = Darwin.poll(&pfds, 2, timeoutMs)
+        guard pollRes > 0 else {
+            return nil
+        }
+        if (pfds[1].revents & Int16(POLLIN)) != 0 || lock.withLock({ cancelled }) {
+            return nil
+        }
+        guard (pfds[0].revents & Int16(POLLIN)) != 0 else {
             return nil
         }
 
@@ -808,10 +961,13 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
         }
         defer { Darwin.close(clientFD) }
 
-        var readPfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
-        let readPoll = Darwin.poll(&readPfd, 1, 1_500)
-        guard readPoll > 0 else {
-            return Data()
+        var readPfds = [
+            pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)
+        ]
+        let readPoll = Darwin.poll(&readPfds, 2, 1_500)
+        guard readPoll > 0, (readPfds[1].revents & Int16(POLLIN)) == 0, !lock.withLock({ cancelled }) else {
+            return nil
         }
 
         var buffer = [UInt8](repeating: 0, count: 1024)
@@ -824,9 +980,18 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
 
     func close() {
         lock.withLock {
+            cancelled = true
             if fd >= 0 {
                 Darwin.close(fd)
                 fd = -1
+            }
+            if wakeReadFD >= 0 {
+                Darwin.close(wakeReadFD)
+                wakeReadFD = -1
+            }
+            if wakeWriteFD >= 0 {
+                Darwin.close(wakeWriteFD)
+                wakeWriteFD = -1
             }
         }
     }
@@ -940,6 +1105,7 @@ private final class LiveCoreRunner: @unchecked Sendable {
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
     private let lock = NSLock()
+    private var didStart = false
     private var observer = CoreLogObserver()
     private var capturedLines: [String] = []
     private let readersGroup = DispatchGroup()
@@ -954,6 +1120,7 @@ private final class LiveCoreRunner: @unchecked Sendable {
 
     func start() throws {
         try process.run()
+        lock.withLock { didStart = true }
         spawnReader(for: stdoutPipe.fileHandleForReading)
         spawnReader(for: stderrPipe.fileHandleForReading)
     }
@@ -963,6 +1130,9 @@ private final class LiveCoreRunner: @unchecked Sendable {
     }
 
     func waitForReady(timeout: Duration) async throws -> CoreSignalState {
+        guard lock.withLock({ didStart }) else {
+            throw TestHarnessError.coreReadyTimeout("Core process has not been started")
+        }
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         while clock.now < deadline {
@@ -984,7 +1154,10 @@ private final class LiveCoreRunner: @unchecked Sendable {
     }
 
     @discardableResult
-    func terminateGracefully(timeout: Duration = .seconds(2.5)) -> (status: Int32, reason: Process.TerminationReason, usedSigKill: Bool) {
+    func terminateGracefully(timeout: Duration = .seconds(2.5)) -> (status: Int32, reason: Process.TerminationReason, usedSigKill: Bool)? {
+        guard lock.withLock({ didStart }) else {
+            return nil
+        }
         var usedSigKill = false
         if process.isRunning {
             _ = Darwin.kill(process.processIdentifier, SIGTERM)
