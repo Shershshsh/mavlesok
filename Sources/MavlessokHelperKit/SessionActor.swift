@@ -238,6 +238,7 @@ public actor SessionActor {
         let id: UUID
         let rules: RoutingRules
         let dataDir: URL
+        let effectiveDataDir: URL
         let missingTags: [String]
     }
 
@@ -279,6 +280,7 @@ public actor SessionActor {
     private var status: SessionStatus = .initial
     private var sessionCounter: UInt64 = 0
     private var hasUnresolvedTeardownFailure = false
+    private var hasPendingStartupDNSRestoreFailure = false
     private var unresolvedTeardownTunName: String?
 
     // Active operational session state
@@ -489,6 +491,29 @@ public actor SessionActor {
         }
     }
 
+    public func recordStartupDNSRestoreFailure(_ detail: String) async {
+        await enqueue { [self] in
+            await self.performRecordStartupDNSRestoreFailure(detail)
+        }
+    }
+
+    private func performRecordStartupDNSRestoreFailure(_ detail: String) {
+        guard !isShutDown else { return }
+        hasUnresolvedTeardownFailure = true
+        hasPendingStartupDNSRestoreFailure = true
+        diagnosticBuffer.record(
+            sessionID: 0,
+            kind: "dns_restore",
+            at: configuration.now()
+        )
+        publishStatus(
+            sessionID: 0,
+            phase: .failed,
+            stage: .dnsRestore,
+            detail: detail
+        )
+    }
+
     public func shutdown() async {
         _ = bumpEpochAndCancelProbe()
         cancelAllBackgroundTasks()
@@ -638,8 +663,10 @@ public actor SessionActor {
         }
 
         let validatedRules: RoutingRules
+        let effectiveDataDir: URL
         do {
             validatedRules = try rules.validated()
+            effectiveDataDir = try await stageDataDirectoryIfNeeded(from: dataDir)
         } catch {
             return IPCCommandResult(ok: false, status: status, message: error.localizedDescription)
         }
@@ -647,7 +674,7 @@ public actor SessionActor {
         if profile.core == .singBox && validatedRules.routingMode == .rule {
             let resolution = await ruleSetManager.resolveRuleSets(
                 rules: validatedRules,
-                dataDir: dataDir,
+                dataDir: effectiveDataDir,
                 now: configuration.now()
             )
             guard isEpochCurrent(attemptEpoch), operational else {
@@ -660,6 +687,7 @@ public actor SessionActor {
                     id: UUID(),
                     rules: validatedRules,
                     dataDir: dataDir,
+                    effectiveDataDir: effectiveDataDir,
                     missingTags: resolution.missingRequired
                 )
                 pendingRules = pending
@@ -674,7 +702,7 @@ public actor SessionActor {
                 pendingDownloadTask = Task { [weak self] in
                     _ = await manager.downloadAndVerify(
                         tags: tags,
-                        dataDir: dataDir,
+                        dataDir: effectiveDataDir,
                         singBoxPath: singBoxPath
                     )
                     guard !Task.isCancelled, let self else { return }
@@ -725,7 +753,7 @@ public actor SessionActor {
 
         let resolution = await ruleSetManager.resolveRuleSets(
             rules: pending.rules,
-            dataDir: pending.dataDir,
+            dataDir: pending.effectiveDataDir,
             now: configuration.now()
         )
         guard !isShutDown,
@@ -861,6 +889,7 @@ public actor SessionActor {
         do {
             try await network.restoreDNSFromJournal()
             appliedDNS = false
+            hasPendingStartupDNSRestoreFailure = false
         } catch {
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] pre-launch DNS restore failed: \(detail)")
@@ -881,13 +910,15 @@ public actor SessionActor {
             return cancelledLaunchResult(sessionID: sessionID)
         }
 
-        // 2. Validate rules, parse profile URL, ensure Russia Pack base files.
+        // 2. Validate rules, parse profile URL, stage read-only user data into cache if configured, ensure Russia Pack base files.
         let validatedRules: RoutingRules
         let profile: ParsedProfile
+        let effectiveDataDir: URL
         do {
             validatedRules = try rules.validated()
             profile = try ProfileParser.parse(url)
-            try russiaPack.ensureBase(in: dataDir)
+            effectiveDataDir = try await stageDataDirectoryIfNeeded(from: dataDir)
+            try russiaPack.ensureBase(in: effectiveDataDir)
         } catch {
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] configuration error: \(detail)")
@@ -907,7 +938,7 @@ public actor SessionActor {
         case .singBox:
             let resolution = await ruleSetManager.resolveRuleSets(
                 rules: validatedRules,
-                dataDir: dataDir,
+                dataDir: effectiveDataDir,
                 now: configuration.now()
             )
             guard isEpochCurrent(attemptEpoch) else {
@@ -915,7 +946,7 @@ public actor SessionActor {
             }
 
             if !resolution.missingRequired.isEmpty {
-                triggerBackgroundRuleSetDownload(tags: resolution.missingRequired, dataDir: dataDir)
+                triggerBackgroundRuleSetDownload(tags: resolution.missingRequired, dataDir: effectiveDataDir)
                 let err = SessionLifecycleError.missingRequiredRuleSets(resolution.missingRequired)
                 let detail = err.localizedDescription
                 await logger.log(level: .warn, message: "[session=\(sessionID)] \(detail)")
@@ -930,22 +961,22 @@ public actor SessionActor {
 
             let backgroundTags = deduplicatePreservingOrder(resolution.missingOptional + resolution.staleTags)
             if !backgroundTags.isEmpty {
-                triggerBackgroundRuleSetDownload(tags: backgroundTags, dataDir: dataDir)
+                triggerBackgroundRuleSetDownload(tags: backgroundTags, dataDir: effectiveDataDir)
             }
 
             attachments = RuleSetAttachments(
-                insidePath: dataDir.appendingPathComponent(RussiaPackManager.insideFileName).path,
-                outsidePath: dataDir.appendingPathComponent(RussiaPackManager.outsideFileName).path,
+                insidePath: effectiveDataDir.appendingPathComponent(RussiaPackManager.insideFileName).path,
+                outsidePath: effectiveDataDir.appendingPathComponent(RussiaPackManager.outsideFileName).path,
                 compiledSRSPaths: resolution.readyPaths
             )
 
         case .xray:
             do {
                 insideDomains = try russiaPack.loadDomains(
-                    from: dataDir.appendingPathComponent(RussiaPackManager.insideFileName)
+                    from: effectiveDataDir.appendingPathComponent(RussiaPackManager.insideFileName)
                 )
                 outsideDomains = try russiaPack.loadDomains(
-                    from: dataDir.appendingPathComponent(RussiaPackManager.outsideFileName)
+                    from: effectiveDataDir.appendingPathComponent(RussiaPackManager.outsideFileName)
                 )
             } catch {
                 let detail = error.localizedDescription
@@ -1238,6 +1269,7 @@ public actor SessionActor {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
+                hasPendingStartupDNSRestoreFailure = false
             } catch {
                 appliedDNS = true
                 let message = "Rollback DNS restore failed after aborted launch: \(error.localizedDescription)"
@@ -1316,6 +1348,7 @@ public actor SessionActor {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
+                hasPendingStartupDNSRestoreFailure = false
             } catch {
                 errors.append("DNS restore failed: \(error.localizedDescription)")
             }
@@ -1358,10 +1391,11 @@ public actor SessionActor {
     private func recoverLeftoverTeardownState() async -> String? {
         var errors: [String] = []
 
-        if appliedDNS {
+        if appliedDNS || hasPendingStartupDNSRestoreFailure {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
+                hasPendingStartupDNSRestoreFailure = false
             } catch {
                 errors.append("DNS restore failed: \(error.localizedDescription)")
             }
@@ -1545,7 +1579,7 @@ public actor SessionActor {
         if let pending = pendingRules, pendingDownloadTask == nil, let url = activeURL {
             let check = await ruleSetManager.resolveRuleSets(
                 rules: pending.rules,
-                dataDir: pending.dataDir,
+                dataDir: pending.effectiveDataDir,
                 now: configuration.now()
             )
             if check.missingRequired.isEmpty {
@@ -1884,6 +1918,340 @@ public actor SessionActor {
     private func cacheDBURL(for dataDir: URL) -> URL {
         let directory = configuration.cacheDirectory ?? configuration.tempConfigDirectory
         return directory.appendingPathComponent("cache.db", isDirectory: false)
+    }
+
+    // MARK: - Read-Only User Data Staging
+
+    private func effectiveDataDirectory(for userDataDir: URL) -> URL {
+        guard let cacheDir = configuration.cacheDirectory else {
+            return userDataDir
+        }
+        if Self.canonicalComparablePath(of: cacheDir) == Self.canonicalComparablePath(of: userDataDir) {
+            return userDataDir
+        }
+        return cacheDir
+    }
+
+    /// Treats `userDataDir` strictly as read-only input when `configuration.cacheDirectory` is set and distinct,
+    /// validating and atomically copying missing or newer Russia Pack / `.srs` files into `cacheDirectory`.
+    private func stageDataDirectoryIfNeeded(from userDataDir: URL) async throws -> URL {
+        let effectiveDir = effectiveDataDirectory(for: userDataDir)
+        guard effectiveDir != userDataDir else {
+            return userDataDir
+        }
+
+        try FileManager.default.createDirectory(
+            at: effectiveDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let userDirFD = Darwin.open(userDataDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if userDirFD < 0 {
+            let code = errno
+            if code == ENOENT {
+                return effectiveDir
+            }
+            if code == ELOOP {
+                throw PathSecurityError.symlinkNotAllowed(userDataDir.path)
+            }
+            if code == ENOTDIR {
+                throw PathSecurityError.notADirectory(userDataDir.path)
+            }
+            throw PathSecurityError.unresolvablePath(path: userDataDir.path, errno: code)
+        }
+        defer { _ = Darwin.close(userDirFD) }
+
+        var userDirStat = stat()
+        guard Darwin.fstat(userDirFD, &userDirStat) == 0 else {
+            throw PathSecurityError.unresolvablePath(path: userDataDir.path, errno: errno)
+        }
+        guard (userDirStat.st_mode & S_IWOTH) == 0 else {
+            throw PathSecurityError.insecurePermissions(
+                path: userDataDir.path,
+                mode: userDirStat.st_mode & 0o7777
+            )
+        }
+        let expectedOwnerUID = userDirStat.st_uid
+
+        let russiaPack = self.russiaPack
+        for fileName in [RussiaPackManager.insideFileName, RussiaPackManager.outsideFileName] {
+            let srcURL = userDataDir.appendingPathComponent(fileName, isDirectory: false)
+            let dstURL = effectiveDir.appendingPathComponent(fileName, isDirectory: false)
+            let staged = try stageEntryIfNewer(
+                dirFD: userDirFD,
+                entryName: fileName,
+                srcPath: srcURL.path,
+                expectedOwnerUID: expectedOwnerUID,
+                maxBytes: RussiaPackManager.maxDownloadBytes,
+                destinationURL: dstURL,
+                validateCandidate: { candidateURL in
+                    (try? russiaPack.loadDomains(from: candidateURL)) != nil
+                }
+            )
+            if staged == .rejectedValidation {
+                await logger.log(
+                    level: .warn,
+                    message: "Skipped invalid user \(fileName) while staging cache from read-only data_dir"
+                )
+            }
+        }
+
+        let userGeoFD = Darwin.openat(
+            userDirFD,
+            RuleSetManager.cacheDirectoryName,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        if userGeoFD < 0 {
+            let code = errno
+            if code == ENOENT {
+                return effectiveDir
+            }
+            let geoPath = RuleSetManager.cacheDirectory(in: userDataDir).path
+            if code == ELOOP {
+                throw PathSecurityError.symlinkNotAllowed(geoPath)
+            }
+            if code == ENOTDIR {
+                throw PathSecurityError.notADirectory(geoPath)
+            }
+            throw PathSecurityError.unresolvablePath(path: geoPath, errno: code)
+        }
+        defer { _ = Darwin.close(userGeoFD) }
+
+        let userGeoDir = RuleSetManager.cacheDirectory(in: userDataDir)
+        var userGeoStat = stat()
+        guard Darwin.fstat(userGeoFD, &userGeoStat) == 0 else {
+            throw PathSecurityError.unresolvablePath(path: userGeoDir.path, errno: errno)
+        }
+        guard userGeoStat.st_uid == expectedOwnerUID else {
+            throw PathSecurityError.unexpectedOwner(
+                path: userGeoDir.path,
+                actualUID: userGeoStat.st_uid,
+                expectedUID: expectedOwnerUID
+            )
+        }
+        guard (userGeoStat.st_mode & S_IWOTH) == 0 else {
+            throw PathSecurityError.insecurePermissions(
+                path: userGeoDir.path,
+                mode: userGeoStat.st_mode & 0o7777
+            )
+        }
+
+        let cacheGeoDir = RuleSetManager.cacheDirectory(in: effectiveDir)
+        let geoEntries = try FileManager.default.contentsOfDirectory(
+            at: userGeoDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        )
+        for entryURL in geoEntries where entryURL.pathExtension.lowercased() == "srs" {
+            let stem = entryURL.deletingPathExtension().lastPathComponent
+            guard let spec = try? RuleSetManager.spec(forTag: stem) else {
+                continue
+            }
+            let dstURL = cacheGeoDir.appendingPathComponent("\(spec.tag).srs", isDirectory: false)
+            _ = try stageEntryIfNewer(
+                dirFD: userGeoFD,
+                entryName: entryURL.lastPathComponent,
+                srcPath: entryURL.path,
+                expectedOwnerUID: expectedOwnerUID,
+                maxBytes: RuleSetManager.maxDownloadBytes,
+                destinationURL: dstURL,
+                validateCandidate: nil
+            )
+        }
+
+        return effectiveDir
+    }
+
+    private enum StageEntryOutcome {
+        case staged
+        case skippedUpToDateOrAbsent
+        case rejectedValidation
+    }
+
+    private func stageEntryIfNewer(
+        dirFD: Int32,
+        entryName: String,
+        srcPath: String,
+        expectedOwnerUID: uid_t,
+        maxBytes: Int,
+        destinationURL: URL,
+        validateCandidate: ((URL) -> Bool)?
+    ) throws -> StageEntryOutcome {
+        let srcFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if srcFD < 0 {
+            let code = errno
+            if code == ENOENT {
+                return .skippedUpToDateOrAbsent
+            }
+            if code == ELOOP {
+                throw PathSecurityError.symlinkNotAllowed(srcPath)
+            }
+            throw PathSecurityError.unresolvablePath(path: srcPath, errno: code)
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        var srcStat = stat()
+        guard Darwin.fstat(srcFD, &srcStat) == 0 else {
+            throw PathSecurityError.unresolvablePath(path: srcPath, errno: errno)
+        }
+        guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
+            throw PathSecurityError.notARegularFile(srcPath)
+        }
+        guard srcStat.st_uid == expectedOwnerUID else {
+            throw PathSecurityError.unexpectedOwner(
+                path: srcPath,
+                actualUID: srcStat.st_uid,
+                expectedUID: expectedOwnerUID
+            )
+        }
+        guard (srcStat.st_mode & S_IWOTH) == 0 else {
+            throw PathSecurityError.insecurePermissions(
+                path: srcPath,
+                mode: srcStat.st_mode & 0o7777
+            )
+        }
+        guard srcStat.st_size > 0, srcStat.st_size <= Int64(maxBytes) else {
+            return .rejectedValidation
+        }
+
+        var dstStat = stat()
+        if Darwin.lstat(destinationURL.path, &dstStat) == 0,
+           (dstStat.st_mode & S_IFMT) == S_IFREG,
+           dstStat.st_size > 0,
+           !Self.isModifiedLater(srcStat.st_mtimespec, than: dstStat.st_mtimespec),
+           validateCandidate?(destinationURL) ?? true
+        {
+            return .skippedUpToDateOrAbsent
+        }
+
+        guard let payload = try Self.readBoundedBytes(from: srcFD, maxBytes: maxBytes), !payload.isEmpty else {
+            return .rejectedValidation
+        }
+
+        let destinationDir = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: destinationDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+
+        let tempURL = destinationDir.appendingPathComponent(
+            ".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)",
+            isDirectory: false
+        )
+        let tempFD = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+        guard tempFD >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        var tempClosed = false
+        var renamed = false
+        defer {
+            if !tempClosed {
+                _ = Darwin.close(tempFD)
+            }
+            if !renamed {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        if Darwin.fchmod(tempFD, 0o644) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        try Self.writeAllBytes(payload, to: tempFD)
+        if Darwin.fsync(tempFD) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        _ = Darwin.fcntl(tempFD, F_FULLFSYNC)
+
+        var times = [srcStat.st_atimespec, srcStat.st_mtimespec]
+        _ = Darwin.futimens(tempFD, &times)
+
+        tempClosed = true
+        if Darwin.close(tempFD) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        if let validateCandidate, !validateCandidate(tempURL) {
+            return .rejectedValidation
+        }
+
+        if Darwin.rename(tempURL.path, destinationURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        renamed = true
+        return .staged
+    }
+
+    private static func canonicalComparablePath(of url: URL) -> String {
+        let standardized = url.standardizedFileURL.path
+        if let realPtr = Darwin.realpath(standardized, nil) {
+            defer { Darwin.free(realPtr) }
+            return String(cString: realPtr)
+        }
+        var probe = url.standardizedFileURL
+        var suffixComponents: [String] = []
+        while probe.path != "/" {
+            let last = probe.lastPathComponent
+            probe = probe.deletingLastPathComponent()
+            suffixComponents.append(last)
+            if let realPtr = Darwin.realpath(probe.path, nil) {
+                defer { Darwin.free(realPtr) }
+                var resolved = URL(fileURLWithPath: String(cString: realPtr), isDirectory: true)
+                for component in suffixComponents.reversed() {
+                    resolved.appendPathComponent(component)
+                }
+                return resolved.standardizedFileURL.path
+            }
+        }
+        return standardized
+    }
+
+    private static func isModifiedLater(_ candidate: timespec, than existing: timespec) -> Bool {
+        if candidate.tv_sec != existing.tv_sec {
+            return candidate.tv_sec > existing.tv_sec
+        }
+        return candidate.tv_nsec > existing.tv_nsec
+    }
+
+    private static func readBoundedBytes(from fd: Int32, maxBytes: Int) throws -> Data? {
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var result = Data()
+        while true {
+            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if result.count + bytesRead > maxBytes {
+                return nil
+            }
+            result.append(contentsOf: buffer.prefix(bytesRead))
+        }
+        return result
+    }
+
+    private static func writeAllBytes(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if written == 0 {
+                    throw POSIXError(.EIO)
+                }
+                offset += written
+            }
+        }
     }
 
     private func buildCoreConfig(

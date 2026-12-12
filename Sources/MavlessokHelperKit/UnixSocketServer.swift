@@ -5,6 +5,15 @@ import os
 
 // MARK: - Unix Socket Server
 
+/// Peer UID authorization policy enforced on `LOCAL_PEERCRED` (`docs/05` §5.1).
+public enum PeerUIDPolicy: Equatable, Sendable {
+    /// Allow only connections from this exact user ID.
+    case pinned(uid_t)
+    /// Dynamically resolve the active non-root `/dev/console` owner on each `accept()`,
+    /// rejecting connections while the login window (`UID 0`) is active.
+    case activeConsoleUser
+}
+
 /// Errors thrown while configuring, binding, or starting `UnixSocketServer`.
 public enum UnixSocketServerError: Error, LocalizedError, Equatable, Sendable {
     case invalidSocketPath(String)
@@ -13,6 +22,7 @@ public enum UnixSocketServerError: Error, LocalizedError, Equatable, Sendable {
     case socketPathOccupied(String)
     case socketSetupFailed(operation: String, errno: Int32)
     case alreadyStarted
+    case cancelledByStop
 
     public var errorDescription: String? {
         switch self {
@@ -28,6 +38,8 @@ public enum UnixSocketServerError: Error, LocalizedError, Equatable, Sendable {
             return "Unix socket \(operation) failed (errno \(code): \(String(cString: Darwin.strerror(code))))."
         case .alreadyStarted:
             return "UnixSocketServer has already been started."
+        case .cancelledByStop:
+            return "UnixSocketServer startup was cancelled by stop()."
         }
     }
 }
@@ -49,6 +61,8 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     private struct ServerState: Sendable {
         var phase: ServerPhase = .idle
+        var stopRequested: Bool = false
+        var startSettledContinuations: [CheckedContinuation<Void, Never>] = []
         var listenFD: Int32 = -1
         var wakeupReadFD: Int32 = -1
         var wakeupWriteFD: Int32 = -1
@@ -60,10 +74,13 @@ public final class UnixSocketServer: @unchecked Sendable {
     }
 
     private final class ClientConnection: @unchecked Sendable {
-        private struct WriteState: Sendable {
+        private struct LifecycleState: Sendable {
             var fd: Int32
-            var closed: Bool = false
+            var stopReadFD: Int32
+            var stopWriteFD: Int32
             var shuttingDown: Bool = false
+            var closed: Bool = false
+            var stopPipeClosed: Bool = false
         }
 
         private struct TaskState: Sendable {
@@ -74,25 +91,43 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         let id: UUID
+        let peerUID: uid_t
         let peerPID: pid_t
         let peerExecutablePath: String
 
-        private let stopReadFD: Int32
-        private let stopWriteFD: Int32
-        private let writeLock: OSAllocatedUnfairLock<WriteState>
+        private let lifecycleLock: OSAllocatedUnfairLock<LifecycleState>
         private let taskLock = OSAllocatedUnfairLock<TaskState>(initialState: TaskState())
-        private let pipeCloseLock = OSAllocatedUnfairLock<Bool>(initialState: false)
         private let readerQueue: DispatchQueue
+        private let writeQueue: DispatchQueue
+        private let writeWaitQueue: DispatchQueue
+        private let writeGroup = DispatchGroup()
 
-        init(id: UUID, fd: Int32, stopReadFD: Int32, stopWriteFD: Int32, peerPID: pid_t, peerExecutablePath: String) {
+        init(
+            id: UUID,
+            fd: Int32,
+            stopReadFD: Int32,
+            stopWriteFD: Int32,
+            peerUID: uid_t,
+            peerPID: pid_t,
+            peerExecutablePath: String
+        ) {
             self.id = id
+            self.peerUID = peerUID
             self.peerPID = peerPID
             self.peerExecutablePath = peerExecutablePath
-            self.stopReadFD = stopReadFD
-            self.stopWriteFD = stopWriteFD
-            self.writeLock = OSAllocatedUnfairLock(initialState: WriteState(fd: fd))
+            self.lifecycleLock = OSAllocatedUnfairLock(
+                initialState: LifecycleState(fd: fd, stopReadFD: stopReadFD, stopWriteFD: stopWriteFD)
+            )
             self.readerQueue = DispatchQueue(
-                label: "com.mavlessok.helper.ipc.client.\(id.uuidString)",
+                label: "com.mavlessok.helper.ipc.client.read.\(id.uuidString)",
+                qos: .userInitiated
+            )
+            self.writeQueue = DispatchQueue(
+                label: "com.mavlessok.helper.ipc.client.write.\(id.uuidString)",
+                qos: .userInitiated
+            )
+            self.writeWaitQueue = DispatchQueue(
+                label: "com.mavlessok.helper.ipc.client.writewait.\(id.uuidString)",
                 qos: .userInitiated
             )
         }
@@ -103,12 +138,12 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         var isShuttingDown: Bool {
-            writeLock.withLock { $0.shuttingDown || $0.closed }
+            lifecycleLock.withLock { $0.shuttingDown || $0.closed }
         }
 
         func setPushTask(_ task: Task<Void, Never>) {
             let shouldCancel = taskLock.withLock { state -> Bool in
-                if writeLock.withLock({ $0.shuttingDown || $0.closed }) {
+                if lifecycleLock.withLock({ $0.shuttingDown || $0.closed }) {
                     return true
                 }
                 state.pushTask = task
@@ -121,7 +156,7 @@ public final class UnixSocketServer: @unchecked Sendable {
 
         func trackCommandTask(_ taskID: UUID, _ task: Task<Void, Never>) {
             let shouldCancel = taskLock.withLock { state -> Bool in
-                if writeLock.withLock({ $0.shuttingDown || $0.closed }) {
+                if lifecycleLock.withLock({ $0.shuttingDown || $0.closed }) {
                     return true
                 }
                 state.inFlightCommands[taskID] = task
@@ -139,29 +174,40 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         @discardableResult
-        func sendEnvelope(_ envelope: IPCEnvelope) -> Bool {
-            let data: Data
-            do {
-                data = try envelope.encodeNDJSONLine()
-            } catch {
+        func sendEnvelope(_ envelope: IPCEnvelope) async -> Bool {
+            guard let data = try? envelope.encodeNDJSONLine() else {
                 return false
             }
-            return sendRawData(data)
+            return await sendRawDataAsync(data)
+        }
+
+        @discardableResult
+        func sendEnvelopeSync(_ envelope: IPCEnvelope) -> Bool {
+            guard let data = try? envelope.encodeNDJSONLine() else {
+                return false
+            }
+            return sendRawDataSync(data)
+        }
+
+        func abortBeforeStart() {
+            initiateShutdown()
+            closeDescriptorOnce()
+            closeStopPipeOnce()
+            markLifecycleFinished()
         }
 
         func initiateShutdown() {
-            let fdToShutdown = writeLock.withLock { state -> Int32 in
+            let fdToShutdown = lifecycleLock.withLock { state -> Int32 in
                 guard !state.shuttingDown, !state.closed else { return -1 }
                 state.shuttingDown = true
+                if !state.stopPipeClosed && state.stopWriteFD >= 0 {
+                    var byte: UInt8 = 1
+                    _ = Darwin.write(state.stopWriteFD, &byte, 1)
+                }
                 return state.fd
             }
             if fdToShutdown >= 0 {
                 _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
-            }
-
-            if !pipeCloseLock.withLock({ $0 }) {
-                var byte: UInt8 = 1
-                _ = Darwin.write(stopWriteFD, &byte, 1)
             }
 
             let tasksToCancel = taskLock.withLock { state -> (Task<Void, Never>?, [Task<Void, Never>]) in
@@ -181,8 +227,13 @@ public final class UnixSocketServer: @unchecked Sendable {
             onMalformedFrame: @Sendable @escaping (Error) -> Void,
             onOversizedFrame: @Sendable @escaping () -> Void
         ) async {
-            let fd = writeLock.withLock { $0.fd }
-            guard fd >= 0 else { return }
+            let descriptors = lifecycleLock.withLock { state -> (fd: Int32, stopReadFD: Int32) in
+                guard !state.closed, !state.shuttingDown else { return (-1, -1) }
+                return (state.fd, state.stopReadFD)
+            }
+            let fd = descriptors.fd
+            let stopReadFD = descriptors.stopReadFD
+            guard fd >= 0, stopReadFD >= 0 else { return }
 
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 readerQueue.async { [weak self] in
@@ -195,7 +246,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                     while !self.isShuttingDown {
                         var pollFDs = [
                             pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
-                            pollfd(fd: self.stopReadFD, events: Int16(POLLIN), revents: 0)
+                            pollfd(fd: stopReadFD, events: Int16(POLLIN), revents: 0)
                         ]
                         let ready = Darwin.poll(&pollFDs, 2, -1)
                         if ready < 0 {
@@ -275,6 +326,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                 _ = await pushTask.value
             }
 
+            await waitForPendingWrites()
             closeDescriptorOnce()
             closeStopPipeOnce()
             markLifecycleFinished()
@@ -295,37 +347,86 @@ public final class UnixSocketServer: @unchecked Sendable {
             }
         }
 
-        private func sendRawData(_ data: Data) -> Bool {
-            let outcome = writeLock.withLock { state -> (succeeded: Bool, shouldShutdown: Bool) in
+        private func tryEnterWrite() -> Bool {
+            lifecycleLock.withLock { state in
                 guard !state.closed, !state.shuttingDown, state.fd >= 0 else {
-                    return (false, false)
+                    return false
                 }
-                let result = data.withUnsafeBytes { rawBuffer -> Bool in
-                    guard let base = rawBuffer.baseAddress else { return true }
-                    var offset = 0
-                    while offset < rawBuffer.count {
-                        let written = Darwin.write(state.fd, base.advanced(by: offset), rawBuffer.count - offset)
-                        if written < 0 {
-                            if errno == EINTR { continue }
-                            return false
-                        }
-                        if written == 0 {
-                            return false
-                        }
-                        offset += written
-                    }
-                    return true
-                }
-                return (result, !result)
+                writeGroup.enter()
+                return true
             }
-            if outcome.shouldShutdown {
+        }
+
+        private func sendRawDataAsync(_ data: Data) async -> Bool {
+            guard tryEnterWrite() else {
+                return false
+            }
+            return await withCheckedContinuation { continuation in
+                writeQueue.async {
+                    defer { self.writeGroup.leave() }
+                    let succeeded = self.writeDataOnWriteQueue(data)
+                    continuation.resume(returning: succeeded)
+                }
+            }
+        }
+
+        private func sendRawDataSync(_ data: Data) -> Bool {
+            guard tryEnterWrite() else {
+                return false
+            }
+            return writeQueue.sync {
+                defer { self.writeGroup.leave() }
+                return self.writeDataOnWriteQueue(data)
+            }
+        }
+
+        private func writeDataOnWriteQueue(_ data: Data) -> Bool {
+            let fd = lifecycleLock.withLock { state -> Int32 in
+                guard !state.closed, !state.shuttingDown, state.fd >= 0 else {
+                    return -1
+                }
+                return state.fd
+            }
+            guard fd >= 0 else {
+                return false
+            }
+
+            let succeeded = data.withUnsafeBytes { rawBuffer -> Bool in
+                guard let base = rawBuffer.baseAddress else { return true }
+                var offset = 0
+                while offset < rawBuffer.count {
+                    if isShuttingDown {
+                        return false
+                    }
+                    let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if written == 0 {
+                        return false
+                    }
+                    offset += written
+                }
+                return true
+            }
+
+            if !succeeded {
                 initiateShutdown()
             }
-            return outcome.succeeded
+            return succeeded
+        }
+
+        private func waitForPendingWrites() async {
+            await withCheckedContinuation { continuation in
+                writeGroup.notify(queue: writeWaitQueue) {
+                    continuation.resume()
+                }
+            }
         }
 
         private func closeDescriptorOnce() {
-            let fdToClose = writeLock.withLock { state -> Int32 in
+            let fdToClose = lifecycleLock.withLock { state -> Int32 in
                 guard !state.closed else { return -1 }
                 state.closed = true
                 state.shuttingDown = true
@@ -339,15 +440,17 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         private func closeStopPipeOnce() {
-            let shouldClose = pipeCloseLock.withLock { alreadyClosed -> Bool in
-                guard !alreadyClosed else { return false }
-                alreadyClosed = true
-                return true
+            let pipeFDs = lifecycleLock.withLock { state -> (Int32, Int32) in
+                guard !state.stopPipeClosed else { return (-1, -1) }
+                state.stopPipeClosed = true
+                let readFD = state.stopReadFD
+                let writeFD = state.stopWriteFD
+                state.stopReadFD = -1
+                state.stopWriteFD = -1
+                return (readFD, writeFD)
             }
-            if shouldClose {
-                if stopReadFD >= 0 { _ = Darwin.close(stopReadFD) }
-                if stopWriteFD >= 0 { _ = Darwin.close(stopWriteFD) }
-            }
+            if pipeFDs.0 >= 0 { _ = Darwin.close(pipeFDs.0) }
+            if pipeFDs.1 >= 0 { _ = Darwin.close(pipeFDs.1) }
         }
 
         private func markLifecycleFinished() {
@@ -366,18 +469,28 @@ public final class UnixSocketServer: @unchecked Sendable {
     public static let defaultMaxFrameBytes: Int = 1024 * 1024
 
     public let socketPath: String
-    public let allowedUID: uid_t
+    public let peerUIDPolicy: PeerUIDPolicy
+    public var allowedUID: uid_t? {
+        switch peerUIDPolicy {
+        case .pinned(let uid):
+            return uid
+        case .activeConsoleUser:
+            return nil
+        }
+    }
     public let helperVersion: String
     public let allowedClientExecutablePrefixes: [String]
     public let maxFrameBytes: Int
 
     private let sessionActor: SessionActor
     private let logger: RollingLogger
+    private let consoleUIDProvider: @Sendable () -> uid_t?
     private let coresVersionProvider: @Sendable () async -> CoreVersions
     private let acceptQueue = DispatchQueue(label: "com.mavlessok.helper.ipc.accept", qos: .userInitiated)
     private let stateLock = OSAllocatedUnfairLock<ServerState>(initialState: ServerState())
+    private let beforeListenHookLock = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
 
-    public init(
+    public convenience init(
         socketPath: String = IPCProtocolConstants.socketPath,
         allowedUID: uid_t,
         sessionActor: SessionActor,
@@ -387,14 +500,43 @@ public final class UnixSocketServer: @unchecked Sendable {
         maxFrameBytes: Int = UnixSocketServer.defaultMaxFrameBytes,
         coresVersionProvider: @escaping @Sendable () async -> CoreVersions = { CoreVersions() }
     ) {
+        self.init(
+            socketPath: socketPath,
+            peerUIDPolicy: .pinned(allowedUID),
+            sessionActor: sessionActor,
+            logger: logger,
+            helperVersion: helperVersion,
+            allowedClientExecutablePrefixes: allowedClientExecutablePrefixes,
+            maxFrameBytes: maxFrameBytes,
+            consoleUIDProvider: HelperConfiguration.readConsoleOwnerUID,
+            coresVersionProvider: coresVersionProvider
+        )
+    }
+
+    public init(
+        socketPath: String = IPCProtocolConstants.socketPath,
+        peerUIDPolicy: PeerUIDPolicy,
+        sessionActor: SessionActor,
+        logger: RollingLogger,
+        helperVersion: String = HelperConfiguration.defaultHelperVersion,
+        allowedClientExecutablePrefixes: [String] = [],
+        maxFrameBytes: Int = UnixSocketServer.defaultMaxFrameBytes,
+        consoleUIDProvider: @escaping @Sendable () -> uid_t? = HelperConfiguration.readConsoleOwnerUID,
+        coresVersionProvider: @escaping @Sendable () async -> CoreVersions = { CoreVersions() }
+    ) {
         self.socketPath = socketPath
-        self.allowedUID = allowedUID
+        self.peerUIDPolicy = peerUIDPolicy
         self.sessionActor = sessionActor
         self.logger = logger
         self.helperVersion = helperVersion
         self.allowedClientExecutablePrefixes = allowedClientExecutablePrefixes
         self.maxFrameBytes = max(1024, maxFrameBytes)
+        self.consoleUIDProvider = consoleUIDProvider
         self.coresVersionProvider = coresVersionProvider
+    }
+
+    internal func setBeforeListenHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeListenHookLock.withLock { $0 = hook }
     }
 
     deinit {
@@ -431,11 +573,8 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     /// Binds the Unix domain socket with `0666` permissions and begins accepting authenticated peers.
     public func start() async throws {
-        try validateSocketPathSyntax()
-        try prepareSocketParentDirectory()
-
         let canStart = stateLock.withLock { state -> Bool in
-            guard state.phase == .idle else { return false }
+            guard state.phase == .idle, !state.stopRequested else { return false }
             state.phase = .starting
             return true
         }
@@ -457,14 +596,27 @@ public final class UnixSocketServer: @unchecked Sendable {
                 if let boundIdentity {
                     Self.unlinkSocketIfOwned(at: socketPath, expectedIdentity: boundIdentity)
                 }
-                stateLock.withLock { state in
-                    state.phase = .idle
+                let waiters = stateLock.withLock { state -> [CheckedContinuation<Void, Never>] in
                     state.listenFD = -1
                     state.wakeupReadFD = -1
                     state.wakeupWriteFD = -1
                     state.boundSocketIdentity = nil
+                    state.phase = state.stopRequested ? .stopped : .idle
+                    let continuations = state.startSettledContinuations
+                    state.startSettledContinuations.removeAll()
+                    return continuations
+                }
+                for waiter in waiters {
+                    waiter.resume()
                 }
             }
+        }
+
+        try validateSocketPathSyntax()
+        try prepareSocketParentDirectory()
+
+        if stateLock.withLock({ $0.stopRequested }) {
+            throw UnixSocketServerError.cancelledByStop
         }
 
         try removeStaleSocketIfPresent()
@@ -477,6 +629,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         wakeupWriteFD = wakeupFDs[1]
         try Self.setCloseOnExec(wakeupReadFD)
         try Self.setCloseOnExec(wakeupWriteFD)
+        try Self.setNonBlocking(wakeupWriteFD, enabled: true)
 
         listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard listenFD >= 0 else {
@@ -498,6 +651,10 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
 
+        if stateLock.withLock({ $0.stopRequested }) {
+            throw UnixSocketServerError.cancelledByStop
+        }
+
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -517,6 +674,14 @@ public final class UnixSocketServer: @unchecked Sendable {
             throw UnixSocketServerError.socketSetupFailed(operation: "chmod", errno: errno)
         }
 
+        if let beforeListenHook = beforeListenHookLock.withLock({ $0 }) {
+            await beforeListenHook()
+        }
+
+        if stateLock.withLock({ $0.stopRequested }) {
+            throw UnixSocketServerError.cancelledByStop
+        }
+
         guard Darwin.listen(listenFD, 16) == 0 else {
             throw UnixSocketServerError.socketSetupFailed(operation: "listen", errno: errno)
         }
@@ -526,49 +691,99 @@ public final class UnixSocketServer: @unchecked Sendable {
         let finalWakeupWriteFD = wakeupWriteFD
         let finalBoundIdentity = boundIdentity
 
-        stateLock.withLock { state in
+        let transition = stateLock.withLock { state -> (didStart: Bool, waiters: [CheckedContinuation<Void, Never>]) in
+            guard !state.stopRequested, state.phase == .starting else {
+                return (false, [])
+            }
             state.phase = .running
             state.listenFD = finalListenFD
             state.wakeupReadFD = finalWakeupReadFD
             state.wakeupWriteFD = finalWakeupWriteFD
             state.boundSocketIdentity = finalBoundIdentity
             state.acceptLoopFinished = false
+            let waiters = state.startSettledContinuations
+            state.startSettledContinuations.removeAll()
+            return (true, waiters)
+        }
+        guard transition.didStart else {
+            throw UnixSocketServerError.cancelledByStop
         }
         started = true
 
         acceptQueue.async { [weak self] in
             self?.runAcceptLoop(listenFD: finalListenFD, wakeupReadFD: finalWakeupReadFD)
         }
+        for waiter in transition.waiters {
+            waiter.resume()
+        }
 
+        let allowedUIDDescription = allowedUID.map(String.init) ?? "active-console-user"
         await logger.log(
             level: .info,
-            message: "IPC Unix socket server listening at \(socketPath) (allowedUID=\(allowedUID))"
+            message: "IPC Unix socket server listening at \(socketPath) (allowedUID=\(allowedUIDDescription))"
         )
     }
 
     /// Stops accepting connections, disconnects all active clients, and unlinks the owned socket file.
     public func stop() async {
-        let existingOrNewStopTask: Task<Void, Never>? = stateLock.withLock { state -> Task<Void, Never>? in
-            switch state.phase {
-            case .idle:
-                state.phase = .stopped
-                return nil
-            case .stopped:
-                return state.stopTask
-            case .stopping:
-                return state.stopTask
-            case .starting, .running:
-                state.phase = .stopping
-                let task = Task<Void, Never> { [self] in
-                    await self.performStop()
-                }
-                state.stopTask = task
-                return task
-            }
+        enum StopAction {
+            case alreadyStopped
+            case waitForStartToSettle
+            case waitForExistingStop(Task<Void, Never>?)
+            case runStop(Task<Void, Never>)
         }
 
-        if let existingOrNewStopTask {
-            await existingOrNewStopTask.value
+        while true {
+            let action = stateLock.withLock { state -> StopAction in
+                switch state.phase {
+                case .idle:
+                    state.stopRequested = true
+                    state.phase = .stopped
+                    return .alreadyStopped
+                case .stopped:
+                    return .waitForExistingStop(state.stopTask)
+                case .stopping:
+                    return .waitForExistingStop(state.stopTask)
+                case .starting:
+                    state.stopRequested = true
+                    return .waitForStartToSettle
+                case .running:
+                    state.stopRequested = true
+                    state.phase = .stopping
+                    let task = Task<Void, Never> { [self] in
+                        await self.performStop()
+                    }
+                    state.stopTask = task
+                    return .runStop(task)
+                }
+            }
+
+            switch action {
+            case .alreadyStopped:
+                return
+            case .waitForStartToSettle:
+                await withCheckedContinuation { continuation in
+                    let settledNow = stateLock.withLock { state -> Bool in
+                        if state.phase != .starting {
+                            return true
+                        }
+                        state.startSettledContinuations.append(continuation)
+                        return false
+                    }
+                    if settledNow {
+                        continuation.resume()
+                    }
+                }
+                continue
+            case .waitForExistingStop(let task):
+                if let task {
+                    await task.value
+                }
+                return
+            case .runStop(let task):
+                await task.value
+                return
+            }
         }
     }
 
@@ -719,7 +934,12 @@ public final class UnixSocketServer: @unchecked Sendable {
                     await loggerRef.log(level: .warn, message: "Rejected IPC client connection: \(reason)")
                 }
             case .success(let peer):
-                startAuthenticatedClient(fd: clientFD, peerPID: peer.pid, executablePath: peer.executablePath)
+                startAuthenticatedClient(
+                    fd: clientFD,
+                    peerUID: peer.uid,
+                    peerPID: peer.pid,
+                    executablePath: peer.executablePath
+                )
             }
         }
     }
@@ -745,8 +965,20 @@ public final class UnixSocketServer: @unchecked Sendable {
         guard cred.cr_version == XUCRED_VERSION else {
             return .failure("unexpected xucred version \(cred.cr_version)")
         }
-        guard cred.cr_uid == allowedUID else {
-            return .failure("UID \(cred.cr_uid) is not authorized (expected \(allowedUID))")
+
+        let expectedUID: uid_t
+        switch peerUIDPolicy {
+        case .pinned(let pinnedUID):
+            expectedUID = pinnedUID
+        case .activeConsoleUser:
+            guard let consoleUID = consoleUIDProvider(), consoleUID != 0 else {
+                return .failure("no active non-root console user is logged in (rejected UID \(cred.cr_uid))")
+            }
+            expectedUID = consoleUID
+        }
+
+        guard cred.cr_uid == expectedUID else {
+            return .failure("UID \(cred.cr_uid) is not authorized (expected \(expectedUID))")
         }
 
         var peerPID: pid_t = 0
@@ -782,7 +1014,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         return .success(VerifiedPeer(uid: cred.cr_uid, pid: peerPID, executablePath: executablePath))
     }
 
-    private func startAuthenticatedClient(fd: Int32, peerPID: pid_t, executablePath: String) {
+    private func startAuthenticatedClient(fd: Int32, peerUID: uid_t, peerPID: pid_t, executablePath: String) {
         var stopFDs: [Int32] = [-1, -1]
         guard Darwin.pipe(&stopFDs) == 0 else {
             _ = Darwin.close(fd)
@@ -790,6 +1022,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
         try? Self.setCloseOnExec(stopFDs[0])
         try? Self.setCloseOnExec(stopFDs[1])
+        try? Self.setNonBlocking(stopFDs[1], enabled: true)
 
         let clientID = UUID()
         let client = ClientConnection(
@@ -797,6 +1030,7 @@ public final class UnixSocketServer: @unchecked Sendable {
             fd: fd,
             stopReadFD: stopFDs[0],
             stopWriteFD: stopFDs[1],
+            peerUID: peerUID,
             peerPID: peerPID,
             peerExecutablePath: executablePath
         )
@@ -807,10 +1041,7 @@ public final class UnixSocketServer: @unchecked Sendable {
             return true
         }
         guard inserted else {
-            client.initiateShutdown()
-            _ = Darwin.close(fd)
-            _ = Darwin.close(stopFDs[0])
-            _ = Darwin.close(stopFDs[1])
+            client.abortBeforeStart()
             return
         }
 
@@ -822,7 +1053,7 @@ public final class UnixSocketServer: @unchecked Sendable {
 
             await logger.log(
                 level: .debug,
-                message: "Accepted IPC peer pid=\(peerPID) path=\(executablePath)"
+                message: "Accepted IPC peer uid=\(peerUID) pid=\(peerPID) path=\(executablePath)"
             )
 
             // Subscribe BEFORE reading commands so no status transition triggered by this client can be missed.
@@ -832,7 +1063,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                     if Task.isCancelled || client.isShuttingDown {
                         break
                     }
-                    let sent = client.sendEnvelope(IPCEnvelope(id: 0, pushEvent: event))
+                    let sent = await client.sendEnvelope(IPCEnvelope(id: 0, pushEvent: event))
                     if !sent {
                         break
                     }
@@ -848,14 +1079,14 @@ public final class UnixSocketServer: @unchecked Sendable {
                     let task = Task { [weak self] in
                         defer { client.untrackCommandTask(cmdID) }
                         guard let self, !Task.isCancelled, !client.isShuttingDown else { return }
-                        let reply = await self.handleCommandEnvelope(envelope)
+                        let reply = await self.handleCommandEnvelope(envelope, peerUID: peerUID)
                         guard !Task.isCancelled, !client.isShuttingDown else { return }
-                        _ = client.sendEnvelope(reply)
+                        _ = await client.sendEnvelope(reply)
                     }
                     client.trackCommandTask(cmdID, task)
                 },
                 onMalformedFrame: { error in
-                    _ = client.sendEnvelope(
+                    _ = client.sendEnvelopeSync(
                         IPCEnvelope(
                             id: 0,
                             message: .error(
@@ -865,7 +1096,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                     )
                 },
                 onOversizedFrame: { [logger] in
-                    _ = client.sendEnvelope(
+                    _ = client.sendEnvelopeSync(
                         IPCEnvelope(
                             id: 0,
                             message: .error(
@@ -898,7 +1129,7 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     // MARK: - IPC Command Dispatch
 
-    private func handleCommandEnvelope(_ envelope: IPCEnvelope) async -> IPCEnvelope {
+    private func handleCommandEnvelope(_ envelope: IPCEnvelope, peerUID: uid_t) async -> IPCEnvelope {
         let requestID = envelope.id
 
         switch envelope.message {
@@ -931,11 +1162,11 @@ public final class UnixSocketServer: @unchecked Sendable {
         case .connect(let payload):
             let validatedDir: URL
             do {
-                validatedDir = try PathSecurity.validateDataDirectory(payload.dataDir, expectedOwnerUID: allowedUID)
+                validatedDir = try PathSecurity.validateDataDirectory(payload.dataDir, expectedOwnerUID: peerUID)
                 try PathSecurity.validateDataFilesIfPresent(
                     in: validatedDir,
                     rules: payload.rules,
-                    expectedOwnerUID: allowedUID
+                    expectedOwnerUID: peerUID
                 )
             } catch {
                 await logger.log(
@@ -959,11 +1190,11 @@ public final class UnixSocketServer: @unchecked Sendable {
         case .refresh(let payload):
             let validatedDir: URL
             do {
-                validatedDir = try PathSecurity.validateDataDirectory(payload.dataDir, expectedOwnerUID: allowedUID)
+                validatedDir = try PathSecurity.validateDataDirectory(payload.dataDir, expectedOwnerUID: peerUID)
                 try PathSecurity.validateDataFilesIfPresent(
                     in: validatedDir,
                     rules: payload.rules,
-                    expectedOwnerUID: allowedUID
+                    expectedOwnerUID: peerUID
                 )
             } catch {
                 await logger.log(
@@ -1043,8 +1274,18 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     // MARK: - Socket Filesystem & Descriptor Utilities
 
+    private static let canonicalSystemSymlinkTargets: [String: String] = [
+        "/tmp": "/private/tmp",
+        "/var": "/private/var",
+        "/var/run": "/private/var/run"
+    ]
+
     private func validateSocketPathSyntax() throws {
         guard !socketPath.isEmpty, socketPath.hasPrefix("/"), !socketPath.utf8.contains(0) else {
+            throw UnixSocketServerError.invalidSocketPath(socketPath)
+        }
+        let components = socketPath.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty, !components.contains("."), !components.contains("..") else {
             throw UnixSocketServerError.invalidSocketPath(socketPath)
         }
         let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
@@ -1058,60 +1299,167 @@ public final class UnixSocketServer: @unchecked Sendable {
         let parentPath = parentURL.path
         let fileManager = FileManager.default
 
-        var st = stat()
-        if Darwin.lstat(parentPath, &st) == 0 {
-            if (st.st_mode & S_IFMT) == S_IFLNK {
-                // System directories like /tmp -> private/tmp are root-owned symlinks; resolve and inspect target via lstat.
-                guard let realCString = Darwin.realpath(parentPath, nil) else {
-                    throw UnixSocketServerError.insecureSocketDirectory(
-                        path: parentPath,
-                        detail: "Could not resolve symlink target (errno \(errno))."
-                    )
-                }
-                defer { Darwin.free(realCString) }
-                let resolvedParentPath = String(cString: realCString)
+        let leafExisted = try validateSocketDirectoryHierarchy(upTo: parentPath, requireLeafExists: false)
+        if !leafExisted {
+            try fileManager.createDirectory(
+                at: parentURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o755]
+            )
+            guard Darwin.chmod(parentPath, 0o755) == 0 else {
+                throw UnixSocketServerError.socketSetupFailed(operation: "chmod socket dir", errno: errno)
+            }
+            if Darwin.geteuid() == 0 {
+                _ = Darwin.chown(parentPath, 0, 0)
+            }
+            _ = try validateSocketDirectoryHierarchy(upTo: parentPath, requireLeafExists: true)
+        }
+
+        if Darwin.geteuid() == 0 {
+            guard let realPtr = Darwin.realpath(parentPath, nil) else {
+                throw UnixSocketServerError.insecureSocketDirectory(
+                    path: parentPath,
+                    detail: "Could not resolve socket parent directory (errno \(errno))."
+                )
+            }
+            defer { Darwin.free(realPtr) }
+            let resolvedParentPath = String(cString: realPtr)
+            if parentPath == IPCProtocolConstants.socketDirectoryPath
+                || resolvedParentPath == "/private\(IPCProtocolConstants.socketDirectoryPath)"
+            {
+                var st = stat()
                 guard Darwin.lstat(resolvedParentPath, &st) == 0 else {
                     throw UnixSocketServerError.insecureSocketDirectory(
                         path: parentPath,
-                        detail: "Could not stat resolved target '\(resolvedParentPath)' (errno \(errno))."
+                        detail: "Could not stat socket directory '\(resolvedParentPath)' (errno \(errno))."
                     )
                 }
-            }
-            guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw UnixSocketServerError.insecureSocketDirectory(path: parentPath, detail: "Not a directory.")
-            }
-
-            let isWorldWritableWithoutSticky = (st.st_mode & (S_IWOTH | S_ISVTX)) == S_IWOTH
-            if isWorldWritableWithoutSticky {
-                throw UnixSocketServerError.insecureSocketDirectory(
-                    path: parentPath,
-                    detail: "Directory is world-writable without sticky bit."
-                )
-            }
-
-            if Darwin.geteuid() == 0 && (parentPath == IPCProtocolConstants.socketDirectoryPath || parentPath == "/private\(IPCProtocolConstants.socketDirectoryPath)") {
                 if st.st_uid != 0 || st.st_gid != 0 {
-                    _ = Darwin.chown(parentPath, 0, 0)
+                    _ = Darwin.chown(resolvedParentPath, 0, 0)
                 }
                 if (st.st_mode & 0o7777) != 0o755 {
-                    guard Darwin.chmod(parentPath, 0o755) == 0 else {
+                    guard Darwin.chmod(resolvedParentPath, 0o755) == 0 else {
                         throw UnixSocketServerError.socketSetupFailed(operation: "chmod socket dir", errno: errno)
                     }
                 }
             }
-            return
         }
+    }
 
-        try fileManager.createDirectory(
-            at: parentURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o755]
-        )
-        guard Darwin.chmod(parentPath, 0o755) == 0 else {
-            throw UnixSocketServerError.socketSetupFailed(operation: "chmod socket dir", errno: errno)
+    private func validateSocketDirectoryHierarchy(upTo parentPath: String, requireLeafExists: Bool) throws -> Bool {
+        let prefixes = Self.directoryPrefixes(for: parentPath)
+        for prefix in prefixes {
+            var linkStat = stat()
+            if Darwin.lstat(prefix, &linkStat) != 0 {
+                let code = errno
+                if code == ENOENT && !requireLeafExists {
+                    return false
+                }
+                throw UnixSocketServerError.insecureSocketDirectory(
+                    path: parentPath,
+                    detail: "Could not inspect directory component '\(prefix)' (errno \(code))."
+                )
+            }
+
+            if (linkStat.st_mode & S_IFMT) == S_IFLNK {
+                guard let expectedTarget = Self.canonicalSystemSymlinkTargets[prefix],
+                      linkStat.st_uid == 0
+                else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Symbolic link is not allowed at '\(prefix)'."
+                    )
+                }
+                guard let realPtr = Darwin.realpath(prefix, nil) else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Could not resolve system symlink '\(prefix)' (errno \(errno))."
+                    )
+                }
+                defer { Darwin.free(realPtr) }
+                let resolvedTarget = String(cString: realPtr)
+                guard resolvedTarget == expectedTarget else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "System symlink '\(prefix)' resolved to unexpected target '\(resolvedTarget)'."
+                    )
+                }
+                var resolvedStat = stat()
+                guard Darwin.lstat(resolvedTarget, &resolvedStat) == 0 else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Could not stat resolved target '\(resolvedTarget)' (errno \(errno))."
+                    )
+                }
+                try Self.validateDirectoryStat(resolvedStat, path: parentPath, componentPath: resolvedTarget)
+            } else {
+                guard (linkStat.st_mode & S_IFMT) == S_IFDIR else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Path component '\(prefix)' is not a directory."
+                    )
+                }
+                guard let realPtr = Darwin.realpath(prefix, nil) else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Could not resolve directory component '\(prefix)' (errno \(errno))."
+                    )
+                }
+                defer { Darwin.free(realPtr) }
+                let resolvedPath = String(cString: realPtr)
+                var resolvedStat = stat()
+                guard Darwin.lstat(resolvedPath, &resolvedStat) == 0 else {
+                    throw UnixSocketServerError.insecureSocketDirectory(
+                        path: parentPath,
+                        detail: "Could not stat resolved directory '\(resolvedPath)' (errno \(errno))."
+                    )
+                }
+                try Self.validateDirectoryStat(resolvedStat, path: parentPath, componentPath: resolvedPath)
+            }
         }
-        if Darwin.geteuid() == 0 {
-            _ = Darwin.chown(parentPath, 0, 0)
+        return true
+    }
+
+    private static func directoryPrefixes(for path: String) -> [String] {
+        var prefixes: [String] = ["/"]
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        var current = ""
+        for component in components {
+            current += "/\(component)"
+            prefixes.append(current)
+        }
+        return prefixes
+    }
+
+    private static func validateDirectoryStat(_ st: stat, path: String, componentPath: String) throws {
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw UnixSocketServerError.insecureSocketDirectory(
+                path: path,
+                detail: "'\(componentPath)' is not a directory."
+            )
+        }
+        let isWorldWritableWithoutSticky = (st.st_mode & (S_IWOTH | S_ISVTX)) == S_IWOTH
+        if isWorldWritableWithoutSticky {
+            throw UnixSocketServerError.insecureSocketDirectory(
+                path: path,
+                detail: "Directory '\(componentPath)' is world-writable without sticky bit."
+            )
+        }
+        let euid = Darwin.geteuid()
+        if euid == 0 {
+            guard st.st_uid == 0 else {
+                throw UnixSocketServerError.insecureSocketDirectory(
+                    path: path,
+                    detail: "Directory '\(componentPath)' is owned by UID \(st.st_uid) instead of root (0)."
+                )
+            }
+        } else {
+            guard st.st_uid == 0 || st.st_uid == euid else {
+                throw UnixSocketServerError.insecureSocketDirectory(
+                    path: path,
+                    detail: "Directory '\(componentPath)' is owned by unexpected UID \(st.st_uid)."
+                )
+            }
         }
     }
 
@@ -1205,7 +1553,15 @@ public struct HelperConfiguration: Equatable, Sendable {
     public static let defaultCoresDirectoryPath = "/Library/Application Support/com.mavlessok.helper/bin"
 
     public let socketPath: String
-    public let allowedUID: uid_t
+    public let peerUIDPolicy: PeerUIDPolicy
+    public var allowedUID: uid_t? {
+        switch peerUIDPolicy {
+        case .pinned(let uid):
+            return uid
+        case .activeConsoleUser:
+            return nil
+        }
+    }
     public let coresDirectory: URL
     public let stateDirectory: URL
     public let logsDirectory: URL
@@ -1239,7 +1595,7 @@ public struct HelperConfiguration: Equatable, Sendable {
         """
         Usage: MavlessokHelper [options]
           --socket-path <path>           Unix socket path (default: \(IPCProtocolConstants.socketPath))
-          --allowed-uid <uid>            Authorized client UID (default: /dev/console owner when root, else current UID)
+          --allowed-uid <uid>            Authorized client UID (default: active non-root /dev/console user when root, else current UID)
           --cores-dir <dir>              Directory containing sing-box and xray (default: \(defaultCoresDirectoryPath))
           --state-dir <dir>              State directory for dns-restore.json and runtime files (default: \(defaultStateDirectoryPath))
           --logs-dir <dir>               Log directory (default: \(defaultLogsDirectoryPath))
@@ -1249,6 +1605,30 @@ public struct HelperConfiguration: Equatable, Sendable {
           --version, -v                  Print helper version and exit
           --help, -h                     Show this help message and exit
         """
+    }
+
+    public init(
+        socketPath: String,
+        peerUIDPolicy: PeerUIDPolicy,
+        coresDirectory: URL,
+        stateDirectory: URL,
+        logsDirectory: URL,
+        autoStopSeconds: TimeInterval? = nil,
+        helperVersion: String = HelperConfiguration.defaultHelperVersion,
+        allowedClientExecutablePrefixes: [String] = [],
+        printVersionAndExit: Bool = false,
+        printHelpAndExit: Bool = false
+    ) {
+        self.socketPath = socketPath
+        self.peerUIDPolicy = peerUIDPolicy
+        self.coresDirectory = coresDirectory
+        self.stateDirectory = stateDirectory
+        self.logsDirectory = logsDirectory
+        self.autoStopSeconds = autoStopSeconds
+        self.helperVersion = helperVersion
+        self.allowedClientExecutablePrefixes = allowedClientExecutablePrefixes
+        self.printVersionAndExit = printVersionAndExit
+        self.printHelpAndExit = printHelpAndExit
     }
 
     public init(
@@ -1263,23 +1643,24 @@ public struct HelperConfiguration: Equatable, Sendable {
         printVersionAndExit: Bool = false,
         printHelpAndExit: Bool = false
     ) {
-        self.socketPath = socketPath
-        self.allowedUID = allowedUID
-        self.coresDirectory = coresDirectory
-        self.stateDirectory = stateDirectory
-        self.logsDirectory = logsDirectory
-        self.autoStopSeconds = autoStopSeconds
-        self.helperVersion = helperVersion
-        self.allowedClientExecutablePrefixes = allowedClientExecutablePrefixes
-        self.printVersionAndExit = printVersionAndExit
-        self.printHelpAndExit = printHelpAndExit
+        self.init(
+            socketPath: socketPath,
+            peerUIDPolicy: .pinned(allowedUID),
+            coresDirectory: coresDirectory,
+            stateDirectory: stateDirectory,
+            logsDirectory: logsDirectory,
+            autoStopSeconds: autoStopSeconds,
+            helperVersion: helperVersion,
+            allowedClientExecutablePrefixes: allowedClientExecutablePrefixes,
+            printVersionAndExit: printVersionAndExit,
+            printHelpAndExit: printHelpAndExit
+        )
     }
 
     public static func parse(
         arguments: [String] = CommandLine.arguments,
         effectiveUID: uid_t = Darwin.geteuid(),
-        processUID: uid_t = Darwin.getuid(),
-        consoleUIDProvider: () -> uid_t? = HelperConfiguration.readConsoleOwnerUID
+        processUID: uid_t = Darwin.getuid()
     ) throws -> HelperConfiguration {
         var socketPath = IPCProtocolConstants.socketPath
         var explicitAllowedUID: uid_t?
@@ -1376,18 +1757,18 @@ public struct HelperConfiguration: Equatable, Sendable {
             index += 1
         }
 
-        let resolvedUID: uid_t
+        let peerUIDPolicy: PeerUIDPolicy
         if let explicitAllowedUID {
-            resolvedUID = explicitAllowedUID
-        } else if effectiveUID == 0, let consoleUID = consoleUIDProvider() {
-            resolvedUID = consoleUID
+            peerUIDPolicy = .pinned(explicitAllowedUID)
+        } else if effectiveUID == 0 {
+            peerUIDPolicy = .activeConsoleUser
         } else {
-            resolvedUID = processUID
+            peerUIDPolicy = .pinned(processUID)
         }
 
         return HelperConfiguration(
             socketPath: socketPath,
-            allowedUID: resolvedUID,
+            peerUIDPolicy: peerUIDPolicy,
             coresDirectory: URL(fileURLWithPath: coresDirectoryPath, isDirectory: true),
             stateDirectory: URL(fileURLWithPath: stateDirectoryPath, isDirectory: true),
             logsDirectory: URL(fileURLWithPath: logsDirectoryPath, isDirectory: true),
@@ -1400,12 +1781,19 @@ public struct HelperConfiguration: Equatable, Sendable {
     }
 
     public static func readConsoleOwnerUID() -> uid_t? {
-        guard let resolvedPtr = Darwin.realpath("/dev/console", nil) else {
+        readConsoleOwnerUID(at: "/dev/console")
+    }
+
+    internal static func readConsoleOwnerUID(at path: String) -> uid_t? {
+        guard let resolvedPtr = Darwin.realpath(path, nil) else {
             return nil
         }
         defer { Darwin.free(resolvedPtr) }
         var st = stat()
         guard Darwin.lstat(resolvedPtr, &st) == 0 else {
+            return nil
+        }
+        guard st.st_uid != 0 else {
             return nil
         }
         return st.st_uid

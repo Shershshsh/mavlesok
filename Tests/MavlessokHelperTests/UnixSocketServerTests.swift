@@ -250,10 +250,15 @@ struct UnixSocketServerTests {
         "/tmp/mavlessok-test-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
     }
 
-    private func makeSessionContext(root: URL) throws -> (
+    private func makeSessionContext(
+        root: URL,
+        useCacheDirectory: Bool = false,
+        diagnosticBuffer: DiagnosticBuffer = DiagnosticBuffer()
+    ) throws -> (
         session: SessionActor,
         logger: RollingLogger,
         dataDir: URL,
+        cacheDir: URL?,
         logsDir: URL,
         coreStartCount: OSAllocatedUnfairLock<Int>
     ) {
@@ -264,6 +269,13 @@ struct UnixSocketServerTests {
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
 
+        var cacheDir: URL?
+        if useCacheDirectory {
+            let dir = root.appendingPathComponent("cache", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            cacheDir = dir
+        }
+
         let logger = RollingLogger(logsDirectory: logsDir)
         let startCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let utunState = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -271,6 +283,7 @@ struct UnixSocketServerTests {
             singBoxBinaryPath: "/usr/bin/true",
             xrayBinaryPath: "/usr/bin/true",
             tempConfigDirectory: configDir,
+            cacheDirectory: cacheDir,
             tunActivationTimeout: .seconds(2),
             tunPollInterval: .milliseconds(10),
             tickInterval: .milliseconds(25),
@@ -287,12 +300,13 @@ struct UnixSocketServerTests {
             dnsProbe: SucceedingDnsProbe(),
             portAllocator: StubPortAllocator(),
             ruleSetManager: StubRuleSetManager(),
+            diagnosticBuffer: diagnosticBuffer,
             coreFactory: { _, _, _, _, _ in
                 startCount.withLock { $0 += 1 }
                 return StubCoreProcess(utunState: utunState)
             }
         )
-        return (session, logger, dataDir, logsDir, startCount)
+        return (session, logger, dataDir, cacheDir, logsDir, startCount)
     }
 
     // MARK: - PathSecurity
@@ -814,16 +828,16 @@ struct UnixSocketServerTests {
 
     // MARK: - CLI Flag Parsing & Core Version Parsing
 
-    @Test("HelperConfiguration parses CLI flags, defaults, root console UID fallback, and rejects invalid arguments")
+    @Test("HelperConfiguration parses CLI flags, defaults, dynamic console policy, and ignores UID 0 console owner")
     func helperConfigurationParsing() throws {
         // Non-root defaults
         let nonRoot = try HelperConfiguration.parse(
             arguments: ["MavlessokHelper"],
             effectiveUID: 501,
-            processUID: 501,
-            consoleUIDProvider: { 502 }
+            processUID: 501
         )
         #expect(nonRoot.socketPath == IPCProtocolConstants.socketPath)
+        #expect(nonRoot.peerUIDPolicy == .pinned(501))
         #expect(nonRoot.allowedUID == 501)
         #expect(nonRoot.coresDirectory.path == HelperConfiguration.defaultCoresDirectoryPath)
         #expect(nonRoot.stateDirectory.path == HelperConfiguration.defaultStateDirectoryPath)
@@ -832,16 +846,26 @@ struct UnixSocketServerTests {
         #expect(!nonRoot.printVersionAndExit)
         #expect(!nonRoot.printHelpAndExit)
 
-        // Root falls back to /dev/console UID
+        // Root without --allowed-uid uses dynamic activeConsoleUser policy instead of pinning UID 0
         let asRoot = try HelperConfiguration.parse(
             arguments: ["MavlessokHelper"],
             effectiveUID: 0,
-            processUID: 0,
-            consoleUIDProvider: { 503 }
+            processUID: 0
         )
-        #expect(asRoot.allowedUID == 503)
+        #expect(asRoot.peerUIDPolicy == .activeConsoleUser)
+        #expect(asRoot.allowedUID == nil)
 
-        // Explicit flags override defaults
+        // readConsoleOwnerUID returns nil for UID 0 (login window / root-owned paths like /dev/null)
+        #expect(HelperConfiguration.readConsoleOwnerUID(at: "/dev/null") == nil)
+        if getuid() != 0 {
+            let userFileRoot = try makeTempRoot()
+            defer { try? FileManager.default.removeItem(at: userFileRoot) }
+            let userFile = userFileRoot.appendingPathComponent("console-sim", isDirectory: false)
+            try Data("x".utf8).write(to: userFile)
+            #expect(HelperConfiguration.readConsoleOwnerUID(at: userFile.path) == getuid())
+        }
+
+        // Explicit --allowed-uid pins that exact UID even when effectiveUID == 0
         let custom = try HelperConfiguration.parse(
             arguments: [
                 "MavlessokHelper",
@@ -854,16 +878,25 @@ struct UnixSocketServerTests {
                 "--helper-version", "2.0.1"
             ],
             effectiveUID: 0,
-            processUID: 0,
-            consoleUIDProvider: { 501 }
+            processUID: 0
         )
         #expect(custom.socketPath == "/tmp/custom.sock")
+        #expect(custom.peerUIDPolicy == .pinned(505))
         #expect(custom.allowedUID == 505)
         #expect(custom.coresDirectory.path == "/tmp/cores")
         #expect(custom.stateDirectory.path == "/tmp/state")
         #expect(custom.logsDirectory.path == "/tmp/logs")
         #expect(custom.autoStopSeconds == 30)
         #expect(custom.helperVersion == "2.0.1")
+
+        // Explicit --allowed-uid 0 is honored when explicitly specified
+        let explicitRootUID = try HelperConfiguration.parse(
+            arguments: ["MavlessokHelper", "--allowed-uid", "0"],
+            effectiveUID: 0,
+            processUID: 0
+        )
+        #expect(explicitRootUID.peerUIDPolicy == .pinned(0))
+        #expect(explicitRootUID.allowedUID == 0)
 
         // --version and --help
         let versionOnly = try HelperConfiguration.parse(arguments: ["MavlessokHelper", "--version"])
@@ -1072,5 +1105,499 @@ struct UnixSocketServerTests {
         #expect(daemon.terminationStatus == 0)
         #expect(!FileManager.default.fileExists(atPath: socketPath))
         #expect(FileManager.default.fileExists(atPath: logsDir.appendingPathComponent("mavlessok-helper_latest.log").path))
+    }
+
+    // MARK: - Round 1 Regression Tests
+
+    @Test("UnixSocketServer.stop() interrupts stalled slow-client write immediately without waiting for SO_SNDTIMEO")
+    func unixSocketServerStopInterruptsStalledWrite() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticBuffer = DiagnosticBuffer(capacity: 256)
+        for index in 0..<256 {
+            diagnosticBuffer.record(
+                sessionID: UInt64(index + 1),
+                kind: "verified_dns",
+                dnsID: UInt16(index + 1),
+                outbound: "remote-dns via proxy",
+                mode: .rule
+            )
+        }
+
+        let context = try makeSessionContext(root: root, diagnosticBuffer: diagnosticBuffer)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        try await server.start()
+
+        let slowClient = try TestUnixSocketClient(socketPath: socketPath)
+        _ = try slowClient.readEnvelope() // initial session_status
+
+        // Send enough large diagnostics queries without draining replies to saturate the Unix socket buffer
+        // and block Darwin.write inside ClientConnection.writeQueue.
+        for requestID in UInt64(1)...UInt64(40) {
+            try slowClient.send(IPCEnvelope(id: requestID, message: .diagnostics(DiagnosticsPayload(appVersion: "1.2.9"))))
+        }
+
+        try await Task.sleep(for: .milliseconds(150))
+
+        let clock = ContinuousClock()
+        let stopStart = clock.now
+        await server.stop()
+        let elapsed = clock.now - stopStart
+
+        #expect(elapsed < .seconds(1.5))
+        await context.session.shutdown()
+    }
+
+    @Test("UnixSocketServer.stop() during .starting awaits settlement and prevents overwriting .stopped with .running")
+    func unixSocketServerStartStopRaceAndClientAcceptStress() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let context = try makeSessionContext(root: root)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+
+        let gateState = OSAllocatedUnfairLock<(
+            hookEntered: Bool,
+            resumeStart: CheckedContinuation<Void, Never>?,
+            resumedEarly: Bool
+        )>(initialState: (false, nil, false))
+
+        server.setBeforeListenHookForTesting {
+            await withCheckedContinuation { continuation in
+                let shouldResumeNow = gateState.withLock { state -> Bool in
+                    state.hookEntered = true
+                    if state.resumedEarly {
+                        return true
+                    }
+                    state.resumeStart = continuation
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                }
+            }
+        }
+
+        let startTask = Task<Error?, Never> {
+            do {
+                try await server.start()
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !gateState.withLock({ $0.hookEntered }) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gateState.withLock { $0.hookEntered })
+        #expect(FileManager.default.fileExists(atPath: socketPath))
+
+        let stopFinished = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let stopTask = Task {
+            await server.stop()
+            stopFinished.withLock { $0 = true }
+        }
+
+        // stop() must wait while start() is still paused in .starting.
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!stopFinished.withLock { $0 })
+
+        let resumeContinuation = gateState.withLock { state -> CheckedContinuation<Void, Never>? in
+            if let cont = state.resumeStart {
+                state.resumeStart = nil
+                return cont
+            }
+            state.resumedEarly = true
+            return nil
+        }
+        resumeContinuation?.resume()
+
+        let startError = await startTask.value
+        await stopTask.value
+        #expect(stopFinished.withLock { $0 })
+        #expect((startError as? UnixSocketServerError) == .cancelledByStop)
+        #expect(!FileManager.default.fileExists(atPath: socketPath))
+
+        // Subsequent start() after stop() must remain rejected with .alreadyStarted.
+        await #expect(throws: UnixSocketServerError.alreadyStarted) {
+            try await server.start()
+        }
+
+        // Rapid start/stop cycles with active client connects must not crash or double-close descriptors.
+        for _ in 0..<8 {
+            let cycleSocket = makeTestSocketPath()
+            defer { _ = Darwin.unlink(cycleSocket) }
+            let cycleServer = UnixSocketServer(
+                socketPath: cycleSocket,
+                allowedUID: getuid(),
+                sessionActor: context.session,
+                logger: context.logger
+            )
+            try await cycleServer.start()
+            let client = try? TestUnixSocketClient(socketPath: cycleSocket)
+            _ = try? client?.readEnvelope(timeoutSeconds: 0.2)
+            await cycleServer.stop()
+        }
+
+        await context.session.shutdown()
+    }
+
+    @Test("UnixSocketServer activeConsoleUser policy rejects nil/0/mismatched UID and accepts matching console UID")
+    func unixSocketServerDynamicActiveConsoleUserPolicy() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let context = try makeSessionContext(root: root, useCacheDirectory: true)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let consoleUID = OSAllocatedUnfairLock<uid_t?>(initialState: nil)
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            peerUIDPolicy: .activeConsoleUser,
+            sessionActor: context.session,
+            logger: context.logger,
+            consoleUIDProvider: { consoleUID.withLock { $0 } }
+        )
+        try await server.start()
+
+        // 1. Login window (nil) -> rejected
+        let clientNil = try TestUnixSocketClient(socketPath: socketPath)
+        #expect(try clientNil.readEnvelope(timeoutSeconds: 2.0) == nil)
+
+        // 2. Console UID 0 -> rejected
+        consoleUID.withLock { $0 = 0 }
+        let clientZero = try TestUnixSocketClient(socketPath: socketPath)
+        #expect(try clientZero.readEnvelope(timeoutSeconds: 2.0) == nil)
+
+        // 3. Different console user -> rejected
+        consoleUID.withLock { $0 = getuid() &+ 1 }
+        let clientOther = try TestUnixSocketClient(socketPath: socketPath)
+        #expect(try clientOther.readEnvelope(timeoutSeconds: 2.0) == nil)
+
+        // 4. Desktop user logs in -> accepted and data_dir validated against live peer UID
+        consoleUID.withLock { $0 = getuid() }
+        let clientValid = try TestUnixSocketClient(socketPath: socketPath)
+        let initialPush = try #require(try clientValid.readEnvelope())
+        #expect(initialPush.id == 0)
+
+        try clientValid.send(IPCEnvelope(id: 1, message: .hello(HelperHelloPayload(appVersion: "1.2.9"))))
+        let helloReply = try #require(try clientValid.readEnvelope())
+        #expect(helloReply.id == 1)
+
+        try clientValid.send(
+            IPCEnvelope(
+                id: 2,
+                message: .connect(
+                    ConnectPayload(url: Self.sampleVLESSURL, rules: .default, dataDir: context.dataDir.path, replace: false)
+                )
+            )
+        )
+        var connectReply: IPCCommandResult?
+        for _ in 0..<20 {
+            let envelope = try #require(try clientValid.readEnvelope())
+            if envelope.id == 2, case .commandResult(let result) = envelope.message {
+                connectReply = result
+                break
+            }
+        }
+        #expect(connectReply?.ok == true)
+
+        await server.stop()
+        await context.session.shutdown()
+    }
+
+    @Test("UnixSocketServer surfaces startup dns_restore failure in initial session_status, hello_reply, and status_reply")
+    func unixSocketServerSurfacesStartupDNSRestoreFailure() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let context = try makeSessionContext(root: root)
+        await context.session.recordStartupDNSRestoreFailure("journal locked on boot")
+
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        try await server.start()
+
+        let client = try TestUnixSocketClient(socketPath: socketPath)
+        let initialPush = try #require(try client.readEnvelope())
+        let expectedStatus = SessionStatus(
+            sessionID: 0,
+            revision: 1,
+            phase: .failed,
+            stage: .dnsRestore,
+            detail: "journal locked on boot"
+        )
+        #expect(initialPush == IPCEnvelope(id: 0, message: .sessionStatus(expectedStatus)))
+
+        try client.send(IPCEnvelope(id: 1, message: .hello(HelperHelloPayload(appVersion: "1.2.9"))))
+        let helloEnvelope = try #require(try client.readEnvelope())
+        guard case .helloReply(let reply) = helloEnvelope.message else {
+            Issue.record("Expected hello_reply, got \(helloEnvelope.message)")
+            await server.stop()
+            await context.session.shutdown()
+            return
+        }
+        #expect(reply.status == expectedStatus)
+
+        try client.send(IPCEnvelope(id: 2, message: .status))
+        let statusEnvelope = try #require(try client.readEnvelope())
+        #expect(statusEnvelope == IPCEnvelope(id: 2, message: .statusReply(expectedStatus)))
+
+        await server.stop()
+        await context.session.shutdown()
+
+        // Also verify the live MavlessokHelper binary surfaces failed/dns_restore when dns-restore.json is corrupt.
+        final class BinaryMarker {}
+        let buildDir = Bundle(for: BinaryMarker.self).bundleURL.deletingLastPathComponent()
+        let helperURL = buildDir.appendingPathComponent("MavlessokHelper")
+        let coresDir = root.appendingPathComponent("live-cores", isDirectory: true)
+        let stateDir = root.appendingPathComponent("live-state", isDirectory: true)
+        let logsDir = root.appendingPathComponent("live-logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: coresDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        try Data("{corrupt-journal".utf8).write(to: stateDir.appendingPathComponent("dns-restore.json"))
+
+        let liveSocketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(liveSocketPath) }
+
+        let daemon = Process()
+        daemon.executableURL = helperURL
+        daemon.arguments = [
+            "--socket-path", liveSocketPath,
+            "--allowed-uid", String(getuid()),
+            "--cores-dir", coresDir.path,
+            "--state-dir", stateDir.path,
+            "--logs-dir", logsDir.path
+        ]
+        try daemon.run()
+        defer {
+            if daemon.isRunning {
+                daemon.terminate()
+                daemon.waitUntilExit()
+            }
+        }
+
+        var connectedLiveClient: TestUnixSocketClient?
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if let liveClient = try? TestUnixSocketClient(socketPath: liveSocketPath) {
+                connectedLiveClient = liveClient
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let liveClient = try #require(connectedLiveClient)
+        let livePush = try #require(try liveClient.readEnvelope())
+        guard case .sessionStatus(let liveStatus) = livePush.message else {
+            Issue.record("Expected session_status push, got \(livePush.message)")
+            return
+        }
+        #expect(liveStatus.sessionID == 0)
+        #expect(liveStatus.phase == .failed)
+        #expect(liveStatus.stage == .dnsRestore)
+        #expect(!liveStatus.detail.isEmpty)
+
+        try liveClient.send(IPCEnvelope(id: 1, message: .hello(HelperHelloPayload(appVersion: "1.2.9"))))
+        let liveHello = try #require(try liveClient.readEnvelope())
+        guard case .helloReply(let liveReply) = liveHello.message else {
+            Issue.record("Expected hello_reply, got \(liveHello.message)")
+            return
+        }
+        #expect(liveReply.status == liveStatus)
+
+        daemon.terminate()
+        let exitDeadline = Date().addingTimeInterval(3.0)
+        while daemon.isRunning && Date() < exitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!daemon.isRunning)
+    }
+
+    @Test("prepareSocketParentDirectory rejects leaf symlinks, ancestor symlinks, and world-writable directories")
+    func prepareSocketParentDirectoryRejectsSymlinksAndUnsafeDirs() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let shortRoot = URL(
+            fileURLWithPath: "/private/tmp/mavlessok-dir-\(getpid())-\(UUID().uuidString.prefix(6))",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: shortRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: shortRoot) }
+
+        let context = try makeSessionContext(root: root)
+
+        let realDir = shortRoot.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+
+        // 1. Leaf socket parent is a symlink -> rejected
+        let leafSymlinkDir = shortRoot.appendingPathComponent("leaf-lnk", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: leafSymlinkDir, withDestinationURL: realDir)
+        let leafSymlinkServer = UnixSocketServer(
+            socketPath: leafSymlinkDir.appendingPathComponent("h.sock").path,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        do {
+            try await leafSymlinkServer.start()
+            Issue.record("Expected insecureSocketDirectory for leaf symlink")
+        } catch let error as UnixSocketServerError {
+            guard case .insecureSocketDirectory = error else {
+                Issue.record("Expected insecureSocketDirectory, got \(error)")
+                return
+            }
+        }
+
+        // 2. Ancestor directory is a symlink -> rejected
+        let ancestorSubSock = leafSymlinkDir.appendingPathComponent("sub/h.sock").path
+        let ancestorSymlinkServer = UnixSocketServer(
+            socketPath: ancestorSubSock,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        do {
+            try await ancestorSymlinkServer.start()
+            Issue.record("Expected insecureSocketDirectory for ancestor symlink")
+        } catch let error as UnixSocketServerError {
+            guard case .insecureSocketDirectory = error else {
+                Issue.record("Expected insecureSocketDirectory, got \(error)")
+                return
+            }
+        }
+
+        // 3. World-writable without sticky bit -> rejected
+        let unsafeDir = shortRoot.appendingPathComponent("unsafe", isDirectory: true)
+        try FileManager.default.createDirectory(at: unsafeDir, withIntermediateDirectories: true)
+        #expect(Darwin.chmod(unsafeDir.path, 0o777) == 0)
+        let unsafeDirServer = UnixSocketServer(
+            socketPath: unsafeDir.appendingPathComponent("h.sock").path,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        do {
+            try await unsafeDirServer.start()
+            Issue.record("Expected insecureSocketDirectory for world-writable dir")
+        } catch let error as UnixSocketServerError {
+            guard case .insecureSocketDirectory = error else {
+                Issue.record("Expected insecureSocketDirectory, got \(error)")
+                return
+            }
+        }
+
+        // 4. Non-directory file as parent -> rejected
+        let regularParent = shortRoot.appendingPathComponent("reg", isDirectory: false)
+        try Data("x".utf8).write(to: regularParent)
+        let regularParentServer = UnixSocketServer(
+            socketPath: regularParent.appendingPathComponent("h.sock").path,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        do {
+            try await regularParentServer.start()
+            Issue.record("Expected insecureSocketDirectory for non-directory parent")
+        } catch let error as UnixSocketServerError {
+            guard case .insecureSocketDirectory = error else {
+                Issue.record("Expected insecureSocketDirectory, got \(error)")
+                return
+            }
+        }
+
+        await context.session.shutdown()
+    }
+
+    @Test("UnixSocketServer with cacheDirectory never writes into user dataDir across connect and refresh")
+    func unixSocketServerWithCacheDirectoryLeavesUserDataDirUntouched() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let context = try makeSessionContext(root: root, useCacheDirectory: true)
+        let cacheDir = try #require(context.cacheDir)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        try await server.start()
+
+        let client = try TestUnixSocketClient(socketPath: socketPath)
+        _ = try client.readEnvelope() // initial session_status
+
+        // First connect
+        try client.send(
+            IPCEnvelope(
+                id: 1,
+                message: .connect(
+                    ConnectPayload(url: Self.sampleVLESSURL, rules: .default, dataDir: context.dataDir.path, replace: false)
+                )
+            )
+        )
+        var firstConnectOK = false
+        for _ in 0..<20 {
+            let envelope = try #require(try client.readEnvelope())
+            if envelope.id == 1, case .commandResult(let res) = envelope.message {
+                firstConnectOK = res.ok
+                break
+            }
+        }
+        #expect(firstConnectOK)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: context.dataDir.path).isEmpty)
+        #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent("inside.json").path))
+
+        // Second connect(replace: true) + refresh still pass PathSecurity and keep dataDir clean
+        try client.send(
+            IPCEnvelope(
+                id: 2,
+                message: .refresh(RefreshPayload(rules: .default, dataDir: context.dataDir.path))
+            )
+        )
+        var refreshOK = false
+        for _ in 0..<20 {
+            let envelope = try #require(try client.readEnvelope())
+            if envelope.id == 2, case .commandResult(let res) = envelope.message {
+                refreshOK = res.ok
+                break
+            }
+        }
+        #expect(refreshOK)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: context.dataDir.path).isEmpty)
+
+        await server.stop()
+        await context.session.shutdown()
     }
 }

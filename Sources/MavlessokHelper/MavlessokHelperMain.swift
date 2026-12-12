@@ -94,9 +94,10 @@ struct MavlessokHelperMain {
         }
 
         let logger = RollingLogger(logsDirectory: config.logsDirectory)
+        let allowedUIDLabel = config.allowedUID.map(String.init) ?? "active-console-user"
         await logger.log(
             level: .info,
-            message: "Starting MavlessokHelper v\(config.helperVersion) (uid=\(Darwin.getuid()), euid=\(Darwin.geteuid()), allowedUID=\(config.allowedUID), socket=\(config.socketPath), autoStop=\(config.autoStopSeconds.map { String($0) } ?? "none"))"
+            message: "Starting MavlessokHelper v\(config.helperVersion) (uid=\(Darwin.getuid()), euid=\(Darwin.geteuid()), allowedUID=\(allowedUIDLabel), socket=\(config.socketPath), autoStop=\(config.autoStopSeconds.map { String($0) } ?? "none"))"
         )
 
         let diagnosticBuffer = DiagnosticBuffer()
@@ -104,14 +105,16 @@ struct MavlessokHelperMain {
         let network = MacNetworkManager(journal: journal)
 
         // Crash recovery: restore any leftover DNS mutations from an interrupted previous run before accepting clients.
+        var startupDNSRestoreError: String?
         do {
             try await network.restoreDNSFromJournal()
         } catch {
+            let detail = error.localizedDescription
+            startupDNSRestoreError = detail
             await logger.log(
                 level: .error,
-                message: "Startup DNS restore from journal failed: \(error.localizedDescription)"
+                message: "Startup DNS restore from journal failed: \(detail)"
             )
-            diagnosticBuffer.record(sessionID: 0, kind: "dns_restore")
         }
 
         let coreVersions = await CoreVersionProber.probe(
@@ -136,10 +139,13 @@ struct MavlessokHelperMain {
             logger: logger,
             diagnosticBuffer: diagnosticBuffer
         )
+        if let startupDNSRestoreError {
+            await sessionActor.recordStartupDNSRestoreFailure(startupDNSRestoreError)
+        }
 
         let server = UnixSocketServer(
             socketPath: config.socketPath,
-            allowedUID: config.allowedUID,
+            peerUIDPolicy: config.peerUIDPolicy,
             sessionActor: sessionActor,
             logger: logger,
             helperVersion: config.helperVersion,

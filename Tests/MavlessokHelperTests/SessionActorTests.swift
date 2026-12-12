@@ -2724,4 +2724,258 @@ struct SessionActorTests {
 
         await session.shutdown()
     }
+
+    // MARK: - 12. Cache Directory Staging & Startup DNS Restore Failure Tests
+
+    @Test("cacheDirectory stages valid newer user files without ever writing to read-only dataDir")
+    func cacheDirectoryStagesReadOnlyUserDataDir() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let cacheDir = dirs.root.appendingPathComponent("helper-cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        actor StagingRuleSetAdapter: RuleSetManaging {
+            private let realManager = RuleSetManager()
+            private(set) var resolveDirs: [URL] = []
+            private(set) var downloadDirs: [URL] = []
+            var autoCompleteDownloads = true
+
+            func resolveRuleSets(rules: RoutingRules, dataDir: URL, now: Date) async -> RuleSetResolution {
+                resolveDirs.append(dataDir)
+                return await realManager.resolveRuleSets(rules: rules, dataDir: dataDir, now: now)
+            }
+
+            func downloadAndVerify(tags: [String], dataDir: URL, singBoxPath: String) async -> [String: Result<URL, Error>] {
+                downloadDirs.append(dataDir)
+                guard autoCompleteDownloads else { return [:] }
+                let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+                try? FileManager.default.createDirectory(at: geoDir, withIntermediateDirectories: true)
+                var results: [String: Result<URL, Error>] = [:]
+                for tag in tags {
+                    let fileURL = geoDir.appendingPathComponent("\(tag).srs", isDirectory: false)
+                    try? Data("downloaded-\(tag)".utf8).write(to: fileURL)
+                    results[tag] = .success(fileURL)
+                }
+                return results
+            }
+        }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let recordedConfigs = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let ruleSetAdapter = StagingRuleSetAdapter()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            cacheDirectory: cacheDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: ruleSetAdapter,
+            coreFactory: { _, _, configData, _, _ in
+                recordedConfigs.withLock { $0.append(configData) }
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        // 1. Connect with empty user dataDir -> all writes go strictly to cacheDir; dataDir remains untouched.
+        let connectResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(connectResult.ok)
+        #expect(connectResult.status.phase == .ready)
+
+        let userEntriesAfterConnect = try FileManager.default.contentsOfDirectory(atPath: dirs.dataDir.path)
+        #expect(userEntriesAfterConnect.isEmpty)
+
+        #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent("inside.json").path))
+        #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent("outside.json").path))
+
+        let configText = String(decoding: try #require(recordedConfigs.withLock { $0.last }), as: UTF8.self)
+        #expect(configText.contains(cacheDir.path))
+        #expect(!configText.contains(dirs.dataDir.path))
+
+        let resolveDirs = await ruleSetAdapter.resolveDirs
+        #expect(!resolveDirs.isEmpty)
+        #expect(resolveDirs.allSatisfy { $0 == cacheDir })
+
+        // 2. Refresh with missing required geosite:telegram -> downloads strictly into cacheDir; dataDir stays untouched.
+        let telegramRules = RoutingRules(
+            routingMode: .rule,
+            domains: [],
+            geoRules: ["geosite:telegram"],
+            processes: []
+        )
+        let refreshMissing = await session.refresh(rules: telegramRules, dataDir: dirs.dataDir)
+        #expect(refreshMissing.ok)
+
+        let relaunchedWithTelegram = await waitUntil {
+            FileManager.default.fileExists(
+                atPath: RuleSetManager.cacheDirectory(in: cacheDir).appendingPathComponent("geosite-telegram.srs").path
+            ) && recordedConfigs.withLock { $0.count >= 2 }
+        }
+        #expect(relaunchedWithTelegram)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dirs.dataDir.path).isEmpty)
+        let downloadDirs = await ruleSetAdapter.downloadDirs
+        #expect(!downloadDirs.isEmpty)
+        #expect(downloadDirs.allSatisfy { $0 == cacheDir })
+
+        // 3. User updates inside.json and adds a newer .srs in dataDir -> refresh stages them into cacheDir.
+        let customInside = """
+        {
+          "version": 1,
+          "rules": [
+            {
+              "domain_suffix": [
+                "staged-custom.example"
+              ]
+            }
+          ]
+        }
+        """
+        let userInsideURL = dirs.dataDir.appendingPathComponent("inside.json")
+        let futureDate = Date().addingTimeInterval(60)
+        try Data(customInside.utf8).write(to: userInsideURL)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: userInsideURL.path)
+
+        let userGeoDir = RuleSetManager.cacheDirectory(in: dirs.dataDir)
+        try FileManager.default.createDirectory(at: userGeoDir, withIntermediateDirectories: true)
+        let userYoutubeSRS = userGeoDir.appendingPathComponent("geosite-youtube.srs")
+        try Data("user-youtube-srs".utf8).write(to: userYoutubeSRS)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: userYoutubeSRS.path)
+
+        let youtubeRules = RoutingRules(
+            routingMode: .rule,
+            domains: [],
+            geoRules: ["russia_pack", "geosite:youtube"],
+            processes: []
+        )
+        let refreshStaged = await session.refresh(rules: youtubeRules, dataDir: dirs.dataDir)
+        #expect(refreshStaged.ok)
+        #expect(refreshStaged.status.phase == .ready)
+
+        let cachedInside = try String(contentsOf: cacheDir.appendingPathComponent("inside.json"), encoding: .utf8)
+        #expect(cachedInside.contains("staged-custom.example"))
+        let cachedYoutube = try Data(
+            contentsOf: RuleSetManager.cacheDirectory(in: cacheDir).appendingPathComponent("geosite-youtube.srs")
+        )
+        #expect(cachedYoutube == Data("user-youtube-srs".utf8))
+        #expect(!FileManager.default.fileExists(atPath: dirs.dataDir.appendingPathComponent("outside.json").path))
+        #expect(!FileManager.default.fileExists(atPath: userGeoDir.appendingPathComponent("geosite-telegram.srs").path))
+
+        // 4. Older user file must NOT overwrite a newer cached copy in cacheDir.
+        let cachedYoutubeURL = RuleSetManager.cacheDirectory(in: cacheDir).appendingPathComponent("geosite-youtube.srs")
+        try Data("newer-cache-youtube-srs".utf8).write(to: cachedYoutubeURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: futureDate.addingTimeInterval(120)],
+            ofItemAtPath: cachedYoutubeURL.path
+        )
+        let refreshPreserveNewer = await session.refresh(rules: youtubeRules, dataDir: dirs.dataDir)
+        #expect(refreshPreserveNewer.ok)
+        #expect(try Data(contentsOf: cachedYoutubeURL) == Data("newer-cache-youtube-srs".utf8))
+
+        // 5. Xray profile also reads Russia Pack from cacheDir without touching user dataDir.
+        let xrayConnect = await session.connect(url: xrayURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(xrayConnect.ok)
+        #expect(xrayConnect.status.phase == .ready)
+        #expect(!FileManager.default.fileExists(atPath: dirs.dataDir.appendingPathComponent("outside.json").path))
+
+        await session.shutdown()
+    }
+
+    @Test("recordStartupDNSRestoreFailure surfaces failed/dns_restore status and recovers on disconnect or replace")
+    func recordStartupDNSRestoreFailureSurfacesAndRecovers() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let diagnosticBuffer = DiagnosticBuffer()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(5),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            diagnosticBuffer: diagnosticBuffer,
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        await session.recordStartupDNSRestoreFailure("journal corrupted")
+
+        let initialStatus = await session.currentStatus()
+        #expect(initialStatus.sessionID == 0)
+        #expect(initialStatus.revision == 1)
+        #expect(initialStatus.phase == .failed)
+        #expect(initialStatus.stage == .dnsRestore)
+        #expect(initialStatus.detail == "journal corrupted")
+
+        let export = await session.diagnostics(appVersion: "1.2.9")
+        #expect(export.events.contains { $0.sessionID == 0 && $0.kind == "dns_restore" })
+
+        // Disconnect while restore is still failing -> retries restore and preserves failed/dns_restore.
+        await network.setRestoreError(MacNetworkError.dnsRestoreFailed(services: ["Wi-Fi"], detail: "still locked"))
+        let failedDisconnect = await session.disconnect()
+        #expect(!failedDisconnect.ok)
+        #expect(failedDisconnect.status.phase == .failed)
+        #expect(failedDisconnect.status.stage == .dnsRestore)
+        #expect(await network.restoreCalls == 1)
+
+        // Once restore clears, disconnect succeeds and clears failure state.
+        await network.setRestoreError(nil)
+        let recoveredDisconnect = await session.disconnect()
+        #expect(recoveredDisconnect.ok)
+        #expect(recoveredDisconnect.status.phase == .disconnected)
+        #expect(recoveredDisconnect.status.stage == .idle)
+        #expect(await network.restoreCalls == 2)
+
+        // Second startup DNS failure can also recover directly via connect(replace: true).
+        await session.recordStartupDNSRestoreFailure("journal locked")
+        let replaceConnect = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(replaceConnect.ok)
+        #expect(replaceConnect.status.phase == .ready)
+        #expect(replaceConnect.status.stage == .verifiedDNS)
+
+        await session.shutdown()
+    }
 }
