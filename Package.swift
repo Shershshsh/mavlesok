@@ -15,6 +15,10 @@ let package = Package(
             name: "MavlessokHelperKit",
             targets: ["MavlessokHelperKit"]
         ),
+        .library(
+            name: "MavlessokAppKit",
+            targets: ["MavlessokAppKit"]
+        ),
         .executable(
             name: "MavlessokHelper",
             targets: ["MavlessokHelper"]
@@ -31,6 +35,10 @@ let package = Package(
             name: "MavlessokHelperKit",
             dependencies: ["MavlessokCore"]
         ),
+        .target(
+            name: "MavlessokAppKit",
+            dependencies: ["MavlessokCore"]
+        ),
         .executableTarget(
             name: "MavlessokHelper",
             dependencies: ["MavlessokHelperKit", "MavlessokCore"]
@@ -42,6 +50,10 @@ let package = Package(
         .testTarget(
             name: "MavlessokHelperTests",
             dependencies: ["MavlessokHelperKit", "MavlessokCore"]
+        ),
+        .testTarget(
+            name: "MavlessokAppTests",
+            dependencies: ["MavlessokAppKit", "MavlessokCore", "MavlessokHelperKit"]
         )
     ]
 )

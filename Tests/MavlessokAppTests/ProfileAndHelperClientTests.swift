@@ -1,0 +1,719 @@
+import Darwin
+import Foundation
+@testable import MavlessokAppKit
+import MavlessokCore
+@testable import MavlessokHelperKit
+import os
+import Security
+import Testing
+
+// MARK: - SecretStore Test Doubles
+
+private final class InMemorySecretStore: SecretStore, @unchecked Sendable {
+    struct State: Sendable {
+        var storage: [UUID: String] = [:]
+        var saveError: Error?
+        var loadErrorByID: [UUID: Error] = [:]
+        var deleteError: Error?
+        var saveCalls: Int = 0
+        var deleteCalls: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func setSaveError(_ error: Error?) {
+        lock.withLock { $0.saveError = error }
+    }
+
+    func setLoadError(_ error: Error?, for id: UUID) {
+        lock.withLock { $0.loadErrorByID[id] = error }
+    }
+
+    func setDeleteError(_ error: Error?) {
+        lock.withLock { $0.deleteError = error }
+    }
+
+    func removeStoredValueDirectly(for id: UUID) {
+        _ = lock.withLock { $0.storage.removeValue(forKey: id) }
+    }
+
+    var allStoredIDs: Set<UUID> {
+        lock.withLock { Set($0.storage.keys) }
+    }
+
+    var saveCallCount: Int {
+        lock.withLock { $0.saveCalls }
+    }
+
+    var deleteCallCount: Int {
+        lock.withLock { $0.deleteCalls }
+    }
+
+    func saveURL(_ url: String, for id: UUID) throws {
+        try lock.withLock { state in
+            state.saveCalls += 1
+            if let error = state.saveError {
+                throw error
+            }
+            state.storage[id] = url
+        }
+    }
+
+    func loadURL(for id: UUID) throws -> String? {
+        try lock.withLock { state in
+            if let error = state.loadErrorByID[id] {
+                throw error
+            }
+            return state.storage[id]
+        }
+    }
+
+    func deleteURL(for id: UUID) throws {
+        try lock.withLock { state in
+            state.deleteCalls += 1
+            if let error = state.deleteError {
+                throw error
+            }
+            state.storage.removeValue(forKey: id)
+        }
+    }
+}
+
+// MARK: - Helper Server Test Doubles
+
+private actor TestNetworkController: NetworkControlling {
+    private let utunState: OSAllocatedUnfairLock<Bool>
+
+    init(utunState: OSAllocatedUnfairLock<Bool>) {
+        self.utunState = utunState
+    }
+
+    func pickFreeUtun() async throws -> String { "utun99" }
+    func utunExists(_ name: String) async -> Bool { utunState.withLock { $0 } }
+    func detectPhysicalMTU(excludingUtun: String?) async -> Int { 1400 }
+    func applyTunDNS(_ dnsIP: String, core: CoreKind) async throws -> [DnsRestoreEntry] {
+        [DnsRestoreEntry(serviceName: "Wi-Fi", originalServers: ["1.1.1.1"])]
+    }
+    func restoreDNSFromJournal() async throws {}
+    func flushDNSCache() async throws {}
+}
+
+private actor TestDnsProbe: DnsProbeTransport {
+    func sendQuery(_ packet: Data, port: UInt16, timeoutSeconds: TimeInterval) async throws -> Data {
+        guard packet.count >= 12 else { return Data() }
+        var response = Data()
+        response.append(packet[packet.startIndex])
+        response.append(packet[packet.startIndex + 1])
+        response.append(contentsOf: [0x81, 0x80])
+        response.append(contentsOf: [0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
+        response.append(packet.dropFirst(12))
+        response.append(contentsOf: [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34])
+        return response
+    }
+}
+
+private final class TestPortAllocator: PortAllocating, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<(udp: UInt16, tcp: UInt16)>(initialState: (58_000, 59_000))
+
+    func allocateUDPPort() throws -> UInt16 {
+        lock.withLock {
+            $0.udp += 1
+            return $0.udp
+        }
+    }
+
+    func allocateTCPPort() throws -> UInt16 {
+        lock.withLock {
+            $0.tcp += 1
+            return $0.tcp
+        }
+    }
+}
+
+private actor TestRuleSetManager: RuleSetManaging {
+    func resolveRuleSets(rules: RoutingRules, dataDir: URL, now: Date) async -> RuleSetResolution {
+        let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+        return RuleSetResolution(
+            readyPaths: [RuleSetManager.adsRuleSetTag: geoDir.appendingPathComponent("\(RuleSetManager.adsRuleSetTag).srs").path],
+            missingRequired: [],
+            missingOptional: [],
+            staleTags: []
+        )
+    }
+
+    func downloadAndVerify(tags: [String], dataDir: URL, singBoxPath: String) async -> [String: Result<URL, Error>] {
+        [:]
+    }
+}
+
+private final class TestCoreProcess: CoreProcessProtocol, Sendable {
+    private let state = OSAllocatedUnfairLock<(running: Bool, signals: CoreSignalState)>(
+        initialState: (false, CoreSignalState(ready: false))
+    )
+    private let utunState: OSAllocatedUnfairLock<Bool>
+
+    init(utunState: OSAllocatedUnfairLock<Bool>) {
+        self.utunState = utunState
+    }
+
+    func start() throws {
+        utunState.withLock { $0 = true }
+        state.withLock {
+            $0.running = true
+            $0.signals = CoreSignalState(ready: true)
+        }
+    }
+
+    func isRunning() -> Bool {
+        state.withLock { $0.running }
+    }
+
+    func exitCode() -> Int32? {
+        state.withLock { $0.running ? nil : 0 }
+    }
+
+    func stop() async {
+        utunState.withLock { $0 = false }
+        state.withLock {
+            $0.running = false
+            $0.signals = CoreSignalState(ready: false)
+        }
+    }
+
+    func currentSignals() -> CoreSignalState {
+        state.withLock { $0.signals }
+    }
+
+    func xrayConnectionsSnapshot() -> [ConnectionSnapshot] { [] }
+}
+
+// MARK: - Suite
+
+@Suite("KeychainStore, ProfileStore, and HelperClient")
+struct ProfileAndHelperClientTests {
+    private static let sampleVLESSURL = "vless://11111111-1111-1111-1111-111111111111@secret.vpn.example.com:443?security=tls&type=ws#My%20Server"
+    private static let sampleHy2URL = "hy2://s3cr3tPass@[2001:db8::1]:443,20000-30000?sni=edge.example.com"
+
+    private func makeTempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mavlessok-apptest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func makeTestSocketPath() -> String {
+        "/tmp/mavlessok-app-test-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+    }
+
+    private func makeServerContext(root: URL) throws -> (
+        session: SessionActor,
+        logger: RollingLogger,
+        dataDir: URL,
+        logsDir: URL
+    ) {
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let configDir = root.appendingPathComponent("tmpcfg", isDirectory: true)
+        let logsDir = root.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+
+        let logger = RollingLogger(logsDirectory: logsDir)
+        let utunState = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/usr/bin/true",
+            xrayBinaryPath: "/usr/bin/true",
+            tempConfigDirectory: configDir,
+            tunActivationTimeout: .seconds(2),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(25),
+            healthProbeInterval: 10.0,
+            quickRetryInterval: 1.0,
+            dnsProbeTimeoutSeconds: 1.0,
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(10)
+        )
+        let session = SessionActor(
+            configuration: config,
+            network: TestNetworkController(utunState: utunState),
+            logger: logger,
+            dnsProbe: TestDnsProbe(),
+            portAllocator: TestPortAllocator(),
+            ruleSetManager: TestRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                TestCoreProcess(utunState: utunState)
+            }
+        )
+        return (session, logger, dataDir, logsDir)
+    }
+
+    // MARK: - KeychainStore & ProfileStore
+
+    @Test("KeychainStore uses legacy generic password attributes without data protection keychain")
+    func keychainStoreQueryOmitsDataProtection() {
+        #expect(KeychainStore.defaultService == "com.mavlessok.profiles")
+        let store = KeychainStore()
+        let id = UUID()
+        let query = store.baseQuery(for: id)
+
+        #expect(query[kSecClass as String] as? String == (kSecClassGenericPassword as String))
+        #expect(query[kSecAttrService as String] as? String == "com.mavlessok.profiles")
+        #expect(query[kSecAttrAccount as String] as? String == id.uuidString)
+        #expect(query[kSecUseDataProtectionKeychain as String] == nil)
+    }
+
+    @Test("ProfileStore auto-fills #remark, falls back to display host, and omits secret URLs from profiles-meta.json")
+    func profileStoreAutoFillsRemarkAndOmitsURLsOnDisk() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataURL = root.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let secretStore = InMemorySecretStore()
+        let store = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+
+        let addedWithRemark = try store.addProfile(name: "   ", url: Self.sampleVLESSURL)
+        #expect(addedWithRemark.name == "My Server")
+        #expect(addedWithRemark.url == Self.sampleVLESSURL)
+        #expect(store.selectedProfileID == addedWithRemark.id)
+
+        let addedWithoutRemark = try store.addProfile(name: "", url: Self.sampleHy2URL)
+        #expect(addedWithoutRemark.name == "[2001:db8::1]")
+        #expect(store.profiles.count == 2)
+        // First profile remains selected until explicitly changed
+        #expect(store.selectedProfileID == addedWithRemark.id)
+
+        // Inspect raw metadata file on disk: must NOT contain URLs, UUIDs, passwords, query params, or a "url" key
+        let diskData = try Data(contentsOf: metadataURL)
+        let diskJSON = try #require(String(data: diskData, encoding: .utf8))
+        #expect(!diskJSON.contains("vless://"))
+        #expect(!diskJSON.contains("hy2://"))
+        #expect(!diskJSON.contains("11111111-1111-1111-1111-111111111111"))
+        #expect(!diskJSON.contains("s3cr3tPass"))
+        #expect(!diskJSON.contains("secret.vpn.example.com"))
+        #expect(!diskJSON.contains("edge.example.com"))
+        #expect(!diskJSON.contains("20000-30000"))
+        #expect(diskJSON.contains("My Server"))
+
+        let topObject = try #require(JSONSerialization.jsonObject(with: diskData) as? [String: Any])
+        let profileDicts = try #require(topObject["profiles"] as? [[String: Any]])
+        #expect(profileDicts.count == 2)
+        for dict in profileDicts {
+            #expect(Set(dict.keys) == Set(["id", "name"]))
+        }
+
+        // Verify a fresh ProfileStore hydrates full URLs from SecretStore
+        let reloadedStore = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+        let loaded = reloadedStore.loadProfiles()
+        #expect(loaded == [addedWithRemark, addedWithoutRemark])
+        #expect(reloadedStore.selectedProfileID == addedWithRemark.id)
+        #expect(reloadedStore.loadIssues.isEmpty)
+    }
+
+    @Test("ProfileStore rejects invalid URLs before mutating metadata or SecretStore")
+    func profileStoreRejectsInvalidURLsCleanly() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataURL = root.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let secretStore = InMemorySecretStore()
+        let store = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+
+        #expect(throws: ProfileParseError.self) {
+            _ = try store.addProfile(name: "Broken", url: "https://example.com")
+        }
+        #expect(throws: ProfileParseError.self) {
+            _ = try store.addProfile(name: "Bad UUID", url: "vless://not-a-uuid@example.com:443?security=tls")
+        }
+
+        #expect(store.profiles.isEmpty)
+        #expect(store.selectedProfileID == nil)
+        #expect(secretStore.saveCallCount == 0)
+        #expect(secretStore.allStoredIDs.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: metadataURL.path))
+    }
+
+    @Test("ProfileStore rolls back SecretStore write if metadata persistence fails, and supports update/delete/select")
+    func profileStoreRollbackAndCRUD() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Metadata save failure rolls back SecretStore entry on addProfile
+        let blockedParent = root.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("block".utf8).write(to: blockedParent)
+        let unreachableMetaURL = blockedParent.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let rollbackSecrets = InMemorySecretStore()
+        let failingStore = ProfileStore(metadataURL: unreachableMetaURL, secretStore: rollbackSecrets)
+
+        #expect(throws: (any Error).self) {
+            _ = try failingStore.addProfile(name: "Test", url: Self.sampleVLESSURL)
+        }
+        #expect(failingStore.profiles.isEmpty)
+        #expect(rollbackSecrets.allStoredIDs.isEmpty)
+        #expect(rollbackSecrets.deleteCallCount == 1)
+
+        // 2. Full update / select / delete lifecycle
+        let metadataURL = root.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let secretStore = InMemorySecretStore()
+        let store = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+
+        let p1 = try store.addProfile(name: "First", url: Self.sampleVLESSURL)
+        let p2 = try store.addProfile(name: "Second", url: Self.sampleHy2URL)
+        try store.selectProfile(id: p2.id)
+        #expect(store.selectedProfileID == p2.id)
+
+        let updatedURL = "vless://22222222-2222-2222-2222-222222222222@new.example.com:8443?security=tls#Renamed%20Node"
+        let updated = try store.updateProfile(id: p1.id, name: "", url: updatedURL)
+        #expect(updated.name == "Renamed Node")
+        #expect(updated.url == updatedURL)
+        #expect(try secretStore.loadURL(for: p1.id) == updatedURL)
+
+        // Delete currently selected profile -> selection shifts to remaining profile
+        try store.deleteProfile(id: p2.id)
+        #expect(store.profiles == [updated])
+        #expect(store.selectedProfileID == p1.id)
+        #expect(try secretStore.loadURL(for: p2.id) == nil)
+
+        let reloaded = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+        #expect(reloaded.loadProfiles() == [updated])
+        #expect(reloaded.selectedProfileID == p1.id)
+    }
+
+    @Test("ProfileStore loadProfiles handles missing/auth-failed secrets and corrupted metadata without crashing")
+    func profileStoreLoadResilience() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataURL = root.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let secretStore = InMemorySecretStore()
+        let store = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+
+        let p1 = try store.addProfile(name: "Missing Secret", url: Self.sampleVLESSURL)
+        let p2 = try store.addProfile(name: "Locked Secret", url: Self.sampleHy2URL)
+
+        secretStore.removeStoredValueDirectly(for: p1.id)
+        secretStore.setLoadError(
+            KeychainStoreError.keychainError(
+                operation: "SecItemCopyMatching",
+                status: errSecAuthFailed,
+                message: "User interaction is not allowed."
+            ),
+            for: p2.id
+        )
+
+        let reloaded = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+        let items = reloaded.loadProfiles()
+        #expect(items.count == 2)
+        #expect(items[0].url.isEmpty)
+        #expect(items[1].url.isEmpty)
+        #expect(reloaded.loadIssues.count == 2)
+        #expect(reloaded.secretError(for: p1.id) != nil)
+        #expect(reloaded.secretError(for: p2.id) != nil)
+
+        // Corrupted metadata file backs up to .bak and resets cleanly
+        try Data("{corrupt-json".utf8).write(to: metadataURL)
+        let corruptedStore = ProfileStore(metadataURL: metadataURL, secretStore: secretStore)
+        let recovered = corruptedStore.loadProfiles()
+        #expect(recovered.isEmpty)
+        #expect(corruptedStore.selectedProfileID == nil)
+        #expect(!corruptedStore.loadIssues.isEmpty)
+        let backupURL = metadataURL.appendingPathExtension("bak")
+        #expect(FileManager.default.fileExists(atPath: backupURL.path))
+    }
+
+    // MARK: - HelperClient vs Real UnixSocketServer
+
+    @Test("HelperClient handles hello, status, session_status pushes, IPCErrorPayload, and reconnect after server restart")
+    func helperClientLifecycleErrorsAndReconnect() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let context1 = try makeServerContext(root: root)
+        let server1 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context1.session,
+            logger: context1.logger,
+            helperVersion: "1.0.0",
+            coresVersionProvider: { CoreVersions(singBox: "1.13.21", xray: "26.11.9") }
+        )
+        try await server1.start()
+
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath,
+                requestTimeout: 5.0,
+                reconnectEnabled: true,
+                reconnectInitialDelay: .milliseconds(30),
+                reconnectMaxDelay: .milliseconds(150)
+            )
+        )
+
+        let pushStream = client.statusStream
+        let collectorTask = Task<[HelperPushEvent], Never> {
+            var collected: [HelperPushEvent] = []
+            for await event in pushStream {
+                collected.append(event)
+            }
+            return collected
+        }
+
+        try await client.connectSocket()
+
+        // 1. hello & status
+        let hello = try await client.hello(appVersion: "1.0.0")
+        #expect(hello.helperVersion == "1.0.0")
+        #expect(hello.protocolVersion == IPCProtocolConstants.protocolVersion)
+        #expect(hello.coreVersions == CoreVersions(singBox: "1.13.21", xray: "26.11.9"))
+        #expect(hello.status == .initial)
+
+        let status = try await client.fetchStatus()
+        #expect(status == .initial)
+
+        // 2. IPCErrorPayload propagation from UnixSocketServer (relative path rejected by PathSecurity)
+        do {
+            _ = try await client.connectSession(
+                url: Self.sampleVLESSURL,
+                rules: .default,
+                dataDir: "relative/bad-dir",
+                replace: false
+            )
+            Issue.record("Expected HelperClientError.serverError for invalid relative dataDir")
+        } catch let error as HelperClientError {
+            guard case .serverError(let payload) = error else {
+                Issue.record("Expected .serverError, got \(error)")
+                throw error
+            }
+            #expect(payload.code == "invalid_path")
+        }
+
+        // 3. Valid connectSession -> push session_status reaches .ready / .verifiedDNS, then refresh/connections/diagnostics/notify/debug/reset/disconnect
+        let connectResult = try await client.connectSession(
+            url: Self.sampleVLESSURL,
+            rules: .default,
+            dataDir: context1.dataDir.path,
+            replace: false
+        )
+        #expect(connectResult.ok)
+
+        let refreshResult = try await client.refreshSession(rules: .default, dataDir: context1.dataDir.path)
+        #expect(refreshResult.ok)
+
+        let connections = try await client.fetchConnections()
+        #expect(connections.isEmpty)
+
+        await client.notifyNetworkChange(.wake)
+
+        let diagnostics = try await client.fetchDiagnostics(appVersion: "1.0.0")
+        #expect(diagnostics.appVersion == "1.0.0")
+        #expect(diagnostics.events.contains { $0.kind == "wake" })
+
+        let debugOn = try await client.setDebugLogging(true)
+        #expect(debugOn.ok)
+        let markerURL = context1.logsDir.appendingPathComponent("debug.enabled")
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+        let debugOff = try await client.setDebugLogging(false)
+        #expect(debugOff.ok)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+
+        let disconnectResult = try await client.disconnectSession()
+        #expect(disconnectResult.ok)
+        #expect(disconnectResult.status.phase == .disconnected)
+
+        let resetResult = try await client.resetNetwork()
+        #expect(resetResult.ok)
+
+        // 4. Restart server on the exact same socketPath -> verify automatic background reconnect + push + commands
+        await server1.stop()
+        await context1.session.shutdown()
+
+        let root2 = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let context2 = try makeServerContext(root: root2)
+        let server2 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context2.session,
+            logger: context2.logger,
+            helperVersion: "2.0.0",
+            coresVersionProvider: { CoreVersions(singBox: "1.13.21", xray: "26.11.9") }
+        )
+        try await server2.start()
+
+        // Wait up to 3s for background auto-reconnect without calling connectSocket() manually
+        var reconnected = false
+        for _ in 0..<60 {
+            if client.isConnected {
+                reconnected = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(reconnected)
+
+        let hello2 = try await client.hello(appVersion: "1.0.0")
+        #expect(hello2.helperVersion == "2.0.0")
+
+        let status2 = try await client.fetchStatus()
+        #expect(status2 == .initial)
+
+        // 5. Explicit disconnectSocket stops reconnection and subsequent commands throw .notConnected
+        await client.disconnectSocket()
+        #expect(!client.isConnected)
+        await #expect(throws: HelperClientError.notConnected) {
+            _ = try await client.fetchStatus()
+        }
+
+        await server2.stop()
+        await context2.session.shutdown()
+        client.finishStreams()
+        let observedEvents = await collectorTask.value
+
+        let sawInitialPush = observedEvents.contains {
+            if case .sessionStatus(let s) = $0 { return s == .initial }
+            return false
+        }
+        let sawReadyPush = observedEvents.contains {
+            if case .sessionStatus(let s) = $0 { return s.phase == .ready && s.stage == .verifiedDNS }
+            return false
+        }
+        #expect(sawInitialPush)
+        #expect(sawReadyPush)
+    }
+
+    @Test("HelperClient throws socketUnavailable when socket path does not exist")
+    func helperClientSocketUnavailable() async throws {
+        let missingPath = makeTestSocketPath()
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: missingPath,
+                requestTimeout: 1.0,
+                reconnectEnabled: false
+            )
+        )
+
+        do {
+            try await client.connectSocket()
+            Issue.record("Expected HelperClientError.socketUnavailable")
+        } catch let error as HelperClientError {
+            guard case .socketUnavailable(let path, _, _) = error else {
+                Issue.record("Expected .socketUnavailable, got \(error)")
+                return
+            }
+            #expect(path == missingPath)
+        }
+    }
+
+    @Test("HelperClient reconnects immediately on command after server restart even while backoff is sleeping")
+    func helperClientReconnectOnCommandAndExplicitReconnect() async throws {
+        let root1 = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root1) }
+
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let context1 = try makeServerContext(root: root1)
+        let server1 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context1.session,
+            logger: context1.logger,
+            helperVersion: "1.1.0"
+        )
+        try await server1.start()
+
+        // Long initial reconnect delay (30s) ensures background timer will NOT finish during test,
+        // specifically exercising immediate reconnect-on-command and explicit reconnect().
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath,
+                requestTimeout: 5.0,
+                reconnectEnabled: true,
+                reconnectInitialDelay: .seconds(30),
+                reconnectMaxDelay: .seconds(30)
+            )
+        )
+
+        try await client.connectSocket()
+        let firstHello = try await client.hello(appVersion: "1.0.0")
+        #expect(firstHello.helperVersion == "1.1.0")
+
+        await server1.stop()
+        await context1.session.shutdown()
+
+        let root2 = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let context2 = try makeServerContext(root: root2)
+        let server2 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context2.session,
+            logger: context2.logger,
+            helperVersion: "1.2.0"
+        )
+        try await server2.start()
+
+        // Immediate command cancels sleeping backoff and connects right away
+        let secondHello = try await client.hello(appVersion: "1.0.0")
+        #expect(secondHello.helperVersion == "1.2.0")
+
+        // Explicit reconnect works cleanly
+        try await client.reconnect()
+        let status = try await client.fetchStatus()
+        #expect(status == .initial)
+
+        await client.disconnectSocket()
+        await server2.stop()
+        await context2.session.shutdown()
+    }
+
+    @Test("HelperClient enforces requestTimeout when peer does not respond")
+    func helperClientEnforcesRequestTimeout() async throws {
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { _ = Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8CString)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in
+            rawPtr.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) })
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bindOK = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        #expect(bindOK)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath,
+                requestTimeout: 0.15,
+                reconnectEnabled: false
+            )
+        )
+        try await client.connectSocket()
+
+        let acceptedFD = Darwin.accept(listenFD, nil, nil)
+        #expect(acceptedFD >= 0)
+        defer {
+            if acceptedFD >= 0 {
+                _ = Darwin.close(acceptedFD)
+            }
+        }
+
+        await #expect(throws: HelperClientError.timedOut(command: "status")) {
+            _ = try await client.fetchStatus()
+        }
+
+        await client.disconnectSocket()
+    }
+}
