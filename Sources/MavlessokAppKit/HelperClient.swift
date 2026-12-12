@@ -124,6 +124,7 @@ public extension HelperControlling {
 public final class HelperClient: HelperControlling, @unchecked Sendable {
     private struct ClientState: Sendable {
         var wantsConnection: Bool = false
+        var hasEstablishedSession: Bool = false
         var isDisposed: Bool = false
         var activeSession: SocketSession?
         var inFlightConnectTask: (id: UUID, task: Task<SocketSession, Error>)?
@@ -161,6 +162,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
         ) in
             state.isDisposed = true
             state.wantsConnection = false
+            state.hasEstablishedSession = false
             let session = state.activeSession
             let connectTask = state.inFlightConnectTask?.task
             let reconnectTask = state.reconnectTask?.task
@@ -258,6 +260,11 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
         }
     }
 
+    internal func initiateActiveSessionShutdownForTesting(explicit: Bool, reason: String) {
+        let session = stateLock.withLock { $0.activeSession }
+        session?.initiateShutdown(explicit: explicit, reason: reason)
+    }
+
     // MARK: - Socket Lifecycle
 
     public func connectSocket() async throws {
@@ -272,6 +279,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
             connSubscribers: [AsyncStream<Bool>.Continuation]
         ) in
             state.wantsConnection = false
+            state.hasEstablishedSession = false
             let session = state.activeSession
             let connectTask = state.inFlightConnectTask?.task
             let reconnectTask = state.reconnectTask?.task
@@ -553,12 +561,14 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
                     state.inFlightConnectTask = nil
                 }
                 guard state.wantsConnection, !state.isDisposed, !Task.isCancelled else {
+                    handleConnectFailureLocked(&state)
                     return (false, [])
                 }
                 if let previous = state.activeSession, !previous.isShuttingDown {
                     previous.initiateShutdown(explicit: true, reason: "Replaced by new connection")
                 }
                 state.activeSession = session
+                state.hasEstablishedSession = true
                 return (true, Array(state.connectionSubscribers.values))
             }
 
@@ -585,6 +595,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
                 if state.inFlightConnectTask?.id == connectID {
                     state.inFlightConnectTask = nil
                 }
+                handleConnectFailureLocked(&state)
             }
             throw error
         }
@@ -695,38 +706,47 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
     }
 
     private func handleSessionClosed(sessionID: UUID, explicit: Bool) {
-        let action = stateLock.withLock { state -> (
-            connSubscribers: [AsyncStream<Bool>.Continuation],
-            shouldStartReconnect: Bool
-        ) in
+        let connSubscribers = stateLock.withLock { state -> [AsyncStream<Bool>.Continuation] in
             var connSubscribers: [AsyncStream<Bool>.Continuation] = []
             if state.activeSession?.id == sessionID {
                 state.activeSession = nil
                 connSubscribers = Array(state.connectionSubscribers.values)
             }
 
-            let shouldStart = !explicit
-                && state.wantsConnection
-                && !state.isDisposed
-                && configuration.reconnectEnabled
-                && state.activeSession == nil
-                && state.reconnectTask == nil
-                && state.inFlightConnectTask == nil
-
-            if shouldStart {
-                let taskID = UUID()
-                let task = Task<Void, Never> { [weak self] in
-                    await self?.runAutoReconnectLoop(taskID: taskID)
-                }
-                state.reconnectTask = (taskID, task)
+            if !explicit {
+                startReconnectIfNeededLocked(&state)
             }
-            return (connSubscribers, shouldStart)
+            return connSubscribers
         }
 
-        for continuation in action.connSubscribers {
+        for continuation in connSubscribers {
             continuation.yield(false)
         }
-        _ = action.shouldStartReconnect
+    }
+
+    private func handleConnectFailureLocked(_ state: inout ClientState) {
+        if !state.hasEstablishedSession {
+            state.wantsConnection = false
+        } else {
+            startReconnectIfNeededLocked(&state)
+        }
+    }
+
+    private func startReconnectIfNeededLocked(_ state: inout ClientState) {
+        let shouldStart = state.wantsConnection
+            && state.hasEstablishedSession
+            && !state.isDisposed
+            && configuration.reconnectEnabled
+            && state.activeSession == nil
+            && state.reconnectTask == nil
+            && state.inFlightConnectTask == nil
+
+        guard shouldStart else { return }
+        let taskID = UUID()
+        let task = Task<Void, Never> { [weak self] in
+            await self?.runAutoReconnectLoop(taskID: taskID)
+        }
+        state.reconnectTask = (taskID, task)
     }
 
     private func runAutoReconnectLoop(taskID: UUID) async {
@@ -785,12 +805,12 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
 
 // MARK: - SocketSession
 
-private enum SocketSendError: Error, Sendable {
+internal enum SocketSendError: Error, Sendable {
     case writeFailedBeforeSend
     case wrapped(HelperClientError)
 }
 
-private final class SocketSession: @unchecked Sendable {
+internal final class SocketSession: @unchecked Sendable {
     private struct PendingRequest {
         let continuation: CheckedContinuation<IPCEnvelope, Error>
         var timeoutTask: Task<Void, Never>?
@@ -844,12 +864,11 @@ private final class SocketSession: @unchecked Sendable {
     ) {
         readerQueue.async { [self] in
             self.runReaderLoop(onPush: onPush)
-            self.writeGroup.wait()
-
             let (reason, explicit) = self.lock.withLock { state -> (String, Bool) in
                 state.shuttingDown = true
                 return (state.shutdownReason, state.explicitShutdown)
             }
+            self.writeGroup.wait()
             self.failAllPending(reason: reason)
             self.closeAllDescriptorsOnce()
             self.markLifecycleFinished()
@@ -858,21 +877,20 @@ private final class SocketSession: @unchecked Sendable {
     }
 
     func initiateShutdown(explicit: Bool, reason: String) {
-        let fdToShutdown = lock.withLock { state -> Int32 in
+        lock.withLock { state in
             if explicit {
                 state.explicitShutdown = true
             }
-            guard !state.shuttingDown, !state.closed else { return -1 }
+            guard !state.shuttingDown, !state.closed else { return }
             state.shuttingDown = true
             state.shutdownReason = reason
+            if state.fd >= 0 {
+                _ = Darwin.shutdown(state.fd, SHUT_RDWR)
+            }
             if state.stopWriteFD >= 0 {
                 var byte: UInt8 = 1
                 _ = Darwin.write(state.stopWriteFD, &byte, 1)
             }
-            return state.fd
-        }
-        if fdToShutdown >= 0 {
-            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
         }
     }
 
@@ -901,10 +919,11 @@ private final class SocketSession: @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let registered = lock.withLock { state -> Bool in
-                    guard !state.shuttingDown, !state.closed, !Task.isCancelled else {
+                    guard !state.shuttingDown, !state.closed, state.fd >= 0, !Task.isCancelled else {
                         return false
                     }
                     state.pendingRequests[requestID] = PendingRequest(continuation: continuation, timeoutTask: nil)
+                    writeGroup.enter()
                     return true
                 }
 
@@ -912,9 +931,7 @@ private final class SocketSession: @unchecked Sendable {
                     if Task.isCancelled {
                         continuation.resume(throwing: CancellationError())
                     } else {
-                        continuation.resume(
-                            throwing: SocketSendError.wrapped(.disconnected(reason: "Socket closed before sending"))
-                        )
+                        continuation.resume(throwing: SocketSendError.writeFailedBeforeSend)
                     }
                     return
                 }
@@ -931,17 +948,13 @@ private final class SocketSession: @unchecked Sendable {
                     )
                 }
 
-                let attachedTimeout = lock.withLock { state -> Bool in
-                    guard var pending = state.pendingRequests[requestID] else {
-                        return false
+                lock.withLock { state in
+                    if var pending = state.pendingRequests[requestID] {
+                        pending.timeoutTask = timeoutTask
+                        state.pendingRequests[requestID] = pending
+                    } else {
+                        timeoutTask.cancel()
                     }
-                    pending.timeoutTask = timeoutTask
-                    state.pendingRequests[requestID] = pending
-                    return true
-                }
-                if !attachedTimeout {
-                    timeoutTask.cancel()
-                    return
                 }
 
                 enqueueWrite(requestID: requestID, wireData: wireData)
@@ -952,18 +965,6 @@ private final class SocketSession: @unchecked Sendable {
     }
 
     private func enqueueWrite(requestID: UInt64, wireData: Data) {
-        let entered = lock.withLock { state -> Bool in
-            guard !state.shuttingDown, !state.closed, state.fd >= 0 else {
-                return false
-            }
-            writeGroup.enter()
-            return true
-        }
-        guard entered else {
-            failPendingRequest(id: requestID, error: SocketSendError.writeFailedBeforeSend)
-            return
-        }
-
         writeQueue.async { [self] in
             defer { self.writeGroup.leave() }
 

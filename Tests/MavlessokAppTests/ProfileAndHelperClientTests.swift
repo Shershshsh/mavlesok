@@ -716,4 +716,221 @@ struct ProfileAndHelperClientTests {
 
         await client.disconnectSocket()
     }
+
+    @Test("Command failing during reconnect backoff re-arms background auto-reconnect and resumes push delivery")
+    func commandFailureDuringBackoffRearmsAutoReconnect() async throws {
+        let root1 = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root1) }
+
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let context1 = try makeServerContext(root: root1)
+        let server1 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context1.session,
+            logger: context1.logger,
+            helperVersion: "1.0.0"
+        )
+        try await server1.start()
+
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath,
+                requestTimeout: 2.0,
+                reconnectEnabled: true,
+                reconnectInitialDelay: .milliseconds(250),
+                reconnectMaxDelay: .milliseconds(250)
+            )
+        )
+
+        let pushStream = client.statusStream
+        let collectorTask = Task<[HelperPushEvent], Never> {
+            var events: [HelperPushEvent] = []
+            for await event in pushStream {
+                events.append(event)
+            }
+            return events
+        }
+
+        // First verify an initial connect failure when socket is missing does NOT arm background auto-reconnect
+        let missingClient = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath + ".missing",
+                requestTimeout: 0.5,
+                reconnectEnabled: true,
+                reconnectInitialDelay: .milliseconds(30),
+                reconnectMaxDelay: .milliseconds(60)
+            )
+        )
+        await #expect(throws: HelperClientError.self) {
+            try await missingClient.connectSocket()
+        }
+        await #expect(throws: HelperClientError.notConnected) {
+            _ = try await missingClient.fetchStatus()
+        }
+
+        // Connect primary client to server1
+        try await client.connectSocket()
+        #expect(try await client.hello(appVersion: "1.0.0").helperVersion == "1.0.0")
+
+        // Stop server1 and wait until client detects disconnection and enters reconnect backoff
+        await server1.stop()
+        await context1.session.shutdown()
+
+        var dropped = false
+        for _ in 0..<40 {
+            if !client.isConnected {
+                dropped = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(dropped)
+
+        // Issue a command while server is still down and backoff is sleeping:
+        // this cancels sleeping reconnectTask, fails with socketUnavailable, and MUST re-arm reconnectTask!
+        do {
+            _ = try await client.fetchStatus()
+            Issue.record("Expected socketUnavailable while server is stopped")
+        } catch let error as HelperClientError {
+            guard case .socketUnavailable = error else {
+                Issue.record("Expected .socketUnavailable, got \(error)")
+                throw error
+            }
+        }
+
+        // Start server2 later -> re-armed background reconnectTask must connect automatically and emit push events
+        let root2 = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root2) }
+        let context2 = try makeServerContext(root: root2)
+        await context2.session.recordStartupDNSRestoreFailure("restarted-push-marker")
+        let server2 = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context2.session,
+            logger: context2.logger,
+            helperVersion: "2.1.0"
+        )
+        try await server2.start()
+
+        var reconnected = false
+        for _ in 0..<60 {
+            if client.isConnected {
+                reconnected = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(reconnected)
+        #expect(try await client.hello(appVersion: "1.0.0").helperVersion == "2.1.0")
+
+        await client.disconnectSocket()
+        await server2.stop()
+        await context2.session.shutdown()
+        client.finishStreams()
+
+        let events = await collectorTask.value
+        let sawRestartPush = events.contains { event in
+            if case .sessionStatus(let status) = event {
+                return status.phase == .failed && status.stage == .dnsRestore && status.detail == "restarted-push-marker"
+            }
+            return false
+        }
+        #expect(sawRestartPush)
+    }
+
+    @Test("Pre-send closing SocketSession retries transparently and concurrent send+close does not crash or touch closed FDs")
+    func preSendRetryAndConcurrentSendCloseSafety() async throws {
+        // 1. Direct SocketSession test: sendRequest on already-shutting-down session throws .writeFailedBeforeSend
+        var pair: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        var stopPipe: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&stopPipe) == 0)
+        defer { _ = Darwin.close(pair[1]) }
+
+        let directSession = SocketSession(
+            fd: pair[0],
+            stopReadFD: stopPipe[0],
+            stopWriteFD: stopPipe[1],
+            maxFrameBytes: 4096
+        )
+        directSession.start(onPush: { _ in }, onClosed: { _, _ in })
+        await directSession.shutdownAndWait(explicit: false, reason: "simulated drop")
+
+        let wire = try IPCEnvelope(id: 1, message: .status).encodeNDJSONLine()
+        do {
+            _ = try await directSession.sendRequest(id: 1, wireData: wire, timeoutSeconds: 1.0, commandName: "status")
+            Issue.record("Expected SocketSendError.writeFailedBeforeSend")
+        } catch let error as SocketSendError {
+            guard case .writeFailedBeforeSend = error else {
+                Issue.record("Expected .writeFailedBeforeSend, got \(error)")
+                return
+            }
+        }
+
+        // 2. HelperClient transparent pre-send retry + concurrent send/close stress test against real UnixSocketServer
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let context = try makeServerContext(root: root)
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger,
+            helperVersion: "1.0.0"
+        )
+        try await server.start()
+
+        let client = HelperClient(
+            configuration: HelperClientConfiguration(
+                socketPath: socketPath,
+                requestTimeout: 2.0,
+                reconnectEnabled: true,
+                reconnectInitialDelay: .milliseconds(20),
+                reconnectMaxDelay: .milliseconds(80)
+            )
+        )
+        try await client.connectSocket()
+
+        // Force unexpected shutdown on active session right before issuing command -> transparent reconnect-and-retry succeeds
+        client.initiateActiveSessionShutdownForTesting(explicit: false, reason: "simulated pre-send close")
+        let recoveredHello = try await client.hello(appVersion: "1.0.0")
+        #expect(recoveredHello.helperVersion == "1.0.0")
+
+        // Concurrent send vs disconnectSocket stress loop
+        for _ in 0..<25 {
+            try await client.connectSocket()
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<4 {
+                    group.addTask {
+                        do {
+                            _ = try await client.fetchStatus()
+                        } catch let error as HelperClientError {
+                            switch error {
+                            case .disconnected, .notConnected, .timedOut:
+                                break
+                            default:
+                                Issue.record("Unexpected HelperClientError during concurrent send+close: \(error)")
+                            }
+                        } catch is CancellationError {
+                        } catch {
+                            Issue.record("Unexpected error during concurrent send+close: \(error)")
+                        }
+                    }
+                }
+                group.addTask {
+                    await client.disconnectSocket()
+                }
+            }
+        }
+
+        await client.disconnectSocket()
+        await server.stop()
+        await context.session.shutdown()
+    }
 }
