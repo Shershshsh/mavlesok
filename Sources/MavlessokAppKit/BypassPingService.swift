@@ -517,10 +517,11 @@ public final class BypassPingService: BypassPinging, Sendable {
                 }
             }
         } onCancel: {
-            let writeFD = cancelWriteLock.withLock { $0 }
-            if let writeFD, writeFD >= 0 {
-                var wakeByte: UInt8 = 1
-                _ = Darwin.write(writeFD, &wakeByte, 1)
+            cancelWriteLock.withLock { writeFD in
+                if let writeFD, writeFD >= 0 {
+                    var wakeByte: UInt8 = 1
+                    _ = Darwin.write(writeFD, &wakeByte, 1)
+                }
             }
         }
     }

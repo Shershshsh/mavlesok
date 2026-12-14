@@ -58,7 +58,37 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         let fallbackPNG: Data?
     }
 
+    internal struct SelfExclusionContext: Sendable {
+        let pid: pid_t?
+        let bundleIdentifier: String?
+        let executableName: String?
+
+        static var current: SelfExclusionContext {
+            from(
+                bundleIdentifier: Bundle.main.bundleIdentifier,
+                executableName: Bundle.main.executableURL?.lastPathComponent,
+                pid: Darwin.getpid()
+            )
+        }
+
+        static func from(
+            bundleIdentifier: String?,
+            executableName: String?,
+            pid: pid_t?
+        ) -> SelfExclusionContext {
+            guard bundleIdentifier == appBundleIdentifierToExclude else {
+                return SelfExclusionContext(pid: nil, bundleIdentifier: nil, executableName: nil)
+            }
+            return SelfExclusionContext(
+                pid: pid,
+                bundleIdentifier: bundleIdentifier,
+                executableName: nonEmptyTrimmed(executableName)
+            )
+        }
+    }
+
     public let iconPixelSize: Int
+    private let selfExclusion: SelfExclusionContext
     private let regularAppsProvider: (@Sendable () async -> [DiscoveredProcess])?
     private let backgroundNamesProvider: (@Sendable () async -> [String])?
 
@@ -68,6 +98,25 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         backgroundNamesProvider: (@Sendable () async -> [String])? = nil
     ) {
         self.iconPixelSize = max(16, min(256, iconPixelSize))
+        self.selfExclusion = SelfExclusionContext.current
+        self.regularAppsProvider = regularAppsProvider
+        self.backgroundNamesProvider = backgroundNamesProvider
+    }
+
+    internal init(
+        iconPixelSize: Int = defaultIconPixelSize,
+        selfBundleIdentifier: String?,
+        selfExecutableName: String?,
+        selfPID: pid_t? = Darwin.getpid(),
+        regularAppsProvider: (@Sendable () async -> [DiscoveredProcess])? = nil,
+        backgroundNamesProvider: (@Sendable () async -> [String])? = nil
+    ) {
+        self.iconPixelSize = max(16, min(256, iconPixelSize))
+        self.selfExclusion = SelfExclusionContext.from(
+            bundleIdentifier: selfBundleIdentifier,
+            executableName: selfExecutableName,
+            pid: selfPID
+        )
         self.regularAppsProvider = regularAppsProvider
         self.backgroundNamesProvider = backgroundNamesProvider
     }
@@ -78,7 +127,11 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
 
         let regularApps = await regularAppsTask
         let backgroundNames = await backgroundNamesTask
-        return Self.mergeAndSort(regularApps: regularApps, backgroundNames: backgroundNames)
+        return Self.mergeAndSort(
+            regularApps: regularApps,
+            backgroundNames: backgroundNames,
+            selfExclusion: selfExclusion
+        )
     }
 
     /// Converts an `NSImage` into a bounded square PNG `Data` payload.
@@ -105,8 +158,9 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         }
 
         let targetSize = iconPixelSize
+        let exclusion = selfExclusion
         let snapshots = await MainActor.run {
-            Self.captureRegularAppSnapshots(iconPixelSize: targetSize)
+            Self.captureRegularAppSnapshots(iconPixelSize: targetSize, selfExclusion: exclusion)
         }
 
         return await withCheckedContinuation { continuation in
@@ -128,8 +182,10 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
     }
 
     @MainActor
-    private static func captureRegularAppSnapshots(iconPixelSize: Int) -> [RawRegularAppSnapshot] {
-        let ownBundleID = Bundle.main.bundleIdentifier
+    private static func captureRegularAppSnapshots(
+        iconPixelSize: Int,
+        selfExclusion: SelfExclusionContext
+    ) -> [RawRegularAppSnapshot] {
         let apps = NSWorkspace.shared.runningApplications
         var snapshots: [RawRegularAppSnapshot] = []
         snapshots.reserveCapacity(apps.count)
@@ -138,9 +194,11 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
             guard app.activationPolicy == .regular, !app.isTerminated else {
                 continue
             }
-            if let ownBundleID,
-               ownBundleID == appBundleIdentifierToExclude,
-               app.bundleIdentifier == ownBundleID
+            if let excludedPID = selfExclusion.pid, app.processIdentifier == excludedPID {
+                continue
+            }
+            if let excludedBundleID = selfExclusion.bundleIdentifier,
+               app.bundleIdentifier == excludedBundleID
             {
                 continue
             }
@@ -149,7 +207,8 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
             let localizedName = nonEmptyTrimmed(app.localizedName)
             guard let rawID = executableName ?? localizedName,
                   let normalizedID = try? ProcessRuleValidator.normalizeProcess(rawID),
-                  !excludedExecutableNames.contains(normalizedID)
+                  !excludedExecutableNames.contains(normalizedID),
+                  normalizedID != selfExclusion.executableName
             else {
                 continue
             }
@@ -275,14 +334,15 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
             return await backgroundNamesProvider()
         }
 
+        let excludedPID = selfExclusion.pid
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: Self.discoverDarwinProcessBasenames())
+                continuation.resume(returning: Self.discoverDarwinProcessBasenames(excludingPID: excludedPID))
             }
         }
     }
 
-    private static func discoverDarwinProcessBasenames() -> [String] {
+    internal static func discoverDarwinProcessBasenames(excludingPID: pid_t? = nil) -> [String] {
         let pids = listAllPIDs()
         guard !pids.isEmpty else {
             return []
@@ -293,6 +353,9 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         names.reserveCapacity(pids.count)
 
         for pid in pids where pid > 0 {
+            if let excludingPID, pid == excludingPID {
+                continue
+            }
             let pathLength = pathBuffer.withUnsafeMutableBufferPointer { buffer -> Int32 in
                 guard let baseAddress = buffer.baseAddress else { return 0 }
                 return Darwin.proc_pidpath(pid, baseAddress, UInt32(buffer.count))
@@ -343,13 +406,20 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
 
     private static func mergeAndSort(
         regularApps: [DiscoveredProcess],
-        backgroundNames: [String]
+        backgroundNames: [String],
+        selfExclusion: SelfExclusionContext
     ) -> [DiscoveredProcess] {
         var byID: [String: DiscoveredProcess] = [:]
 
         for app in regularApps {
+            if let excludedBundleID = selfExclusion.bundleIdentifier,
+               app.bundleIdentifier == excludedBundleID
+            {
+                continue
+            }
             guard let normalizedID = try? ProcessRuleValidator.normalizeProcess(app.id),
-                  !excludedExecutableNames.contains(normalizedID)
+                  !excludedExecutableNames.contains(normalizedID),
+                  normalizedID != selfExclusion.executableName
             else {
                 continue
             }
@@ -375,6 +445,7 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         for rawName in backgroundNames {
             guard let normalizedID = try? ProcessRuleValidator.normalizeProcess(rawName),
                   !excludedExecutableNames.contains(normalizedID),
+                  normalizedID != selfExclusion.executableName,
                   byID[normalizedID] == nil
             else {
                 continue

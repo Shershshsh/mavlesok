@@ -165,6 +165,7 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
     private let pathMonitorFactory: @Sendable () -> any PathMonitoring
     private let notificationCenter: NotificationCenter
     private let monitorQueue = DispatchQueue(label: "com.mavlessok.app.network-event-monitor", qos: .utility)
+    private let lifecycleLock = NSLock()
     private let stateLock: OSAllocatedUnfairLock<State>
 
     public init(
@@ -190,60 +191,76 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
     }
 
     public func start(onChange: @escaping @Sendable (NetworkChangeReason) -> Void) {
-        stop()
+        lifecycleLock.withLock {
+            let monitor = pathMonitorFactory()
+            let token = notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.handleWakeNotification()
+            }
+            let registration = ObserverRegistration(center: notificationCenter, token: token)
 
-        let monitor = pathMonitorFactory()
-        let token = notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.handleWakeNotification()
-        }
-        let registration = ObserverRegistration(center: notificationCenter, token: token)
+            let previous = stateLock.withLock { state -> (
+                monitor: (any PathMonitoring)?,
+                wakeObserver: ObserverRegistration?,
+                debounceTask: Task<Void, Never>?
+            ) in
+                let oldMonitor = state.monitor
+                let oldObserver = state.wakeObserver
+                let oldTask = state.debounceTask
 
-        stateLock.withLock { state in
-            state.isRunning = true
-            state.monitor = monitor
-            state.wakeObserver = registration
-            state.activeHandler = onChange
-            state.baselineRecorded = false
-            state.lastSnapshot = nil
-            state.pendingReason = nil
-            state.debounceGeneration &+= 1
-            state.debounceTask = nil
-        }
+                state.isRunning = true
+                state.monitor = monitor
+                state.wakeObserver = registration
+                state.activeHandler = onChange
+                state.baselineRecorded = false
+                state.lastSnapshot = nil
+                state.pendingReason = nil
+                state.debounceGeneration &+= 1
+                state.debounceTask = nil
 
-        monitor.start(queue: monitorQueue) { [weak self] snapshot in
-            self?.handlePathSnapshot(snapshot)
+                return (oldMonitor, oldObserver, oldTask)
+            }
+
+            previous.debounceTask?.cancel()
+            previous.monitor?.cancel()
+            previous.wakeObserver?.invalidate()
+
+            monitor.start(queue: monitorQueue) { [weak self] snapshot in
+                self?.handlePathSnapshot(snapshot)
+            }
         }
     }
 
     public func stop() {
-        let teardown = stateLock.withLock { state -> (
-            monitor: (any PathMonitoring)?,
-            wakeObserver: ObserverRegistration?,
-            debounceTask: Task<Void, Never>?
-        ) in
-            state.isRunning = false
-            state.baselineRecorded = false
-            state.lastSnapshot = nil
-            state.pendingReason = nil
-            state.activeHandler = nil
-            state.debounceGeneration &+= 1
+        lifecycleLock.withLock {
+            let teardown = stateLock.withLock { state -> (
+                monitor: (any PathMonitoring)?,
+                wakeObserver: ObserverRegistration?,
+                debounceTask: Task<Void, Never>?
+            ) in
+                state.isRunning = false
+                state.baselineRecorded = false
+                state.lastSnapshot = nil
+                state.pendingReason = nil
+                state.activeHandler = nil
+                state.debounceGeneration &+= 1
 
-            let monitor = state.monitor
-            let wakeObserver = state.wakeObserver
-            let debounceTask = state.debounceTask
-            state.monitor = nil
-            state.wakeObserver = nil
-            state.debounceTask = nil
-            return (monitor, wakeObserver, debounceTask)
+                let monitor = state.monitor
+                let wakeObserver = state.wakeObserver
+                let debounceTask = state.debounceTask
+                state.monitor = nil
+                state.wakeObserver = nil
+                state.debounceTask = nil
+                return (monitor, wakeObserver, debounceTask)
+            }
+
+            teardown.debounceTask?.cancel()
+            teardown.monitor?.cancel()
+            teardown.wakeObserver?.invalidate()
         }
-
-        teardown.debounceTask?.cancel()
-        teardown.monitor?.cancel()
-        teardown.wakeObserver?.invalidate()
     }
 
     // MARK: - Event Handling

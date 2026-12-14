@@ -901,4 +901,135 @@ struct MacServicesTests {
         try? await Task.sleep(for: .milliseconds(50))
         monitor.stop()
     }
+
+    // MARK: - Round 1 Regression Tests
+
+    @Test("BypassPingService handles concurrent cancellation safely without FD use-after-close")
+    func bypassPingConcurrentCancellationSafety() async throws {
+        let server = try LocalLoopbackTCPServer(ipv6: false)
+        defer { server.stop() }
+
+        let runner = MockSystemCommandRunner { executable, _, _ in
+            if executable == "/sbin/route" {
+                return (0, "  interface: en0\n", "")
+            }
+            return (1, "", "")
+        }
+
+        let service = BypassPingService(commandRunner: runner)
+        let url = "hy2://pass@127.0.0.1:\(server.port),20000-30000"
+
+        for _ in 0..<40 {
+            let task = Task {
+                await service.measurePing(profileURL: url)
+            }
+            await Task.yield()
+            task.cancel()
+            _ = await task.value
+        }
+
+        // Subsequent non-cancelled call must still succeed cleanly with no leaked/corrupted descriptors.
+        let ms = try #require(await service.measurePing(profileURL: url))
+        #expect(ms >= 1)
+    }
+
+    @Test("ProcessDiscoveryService excludes self from both regular apps and background processes when running as Mavlessok app")
+    func processDiscoverySelfExclusionInAppAndBackgroundLists() async throws {
+        let providerScopedService = ProcessDiscoveryService(
+            selfBundleIdentifier: "com.mavlessok.app",
+            selfExecutableName: "Mavlessok",
+            selfPID: getpid(),
+            regularAppsProvider: {
+                [
+                    DiscoveredProcess(
+                        id: "Mavlessok",
+                        name: "mavlessok",
+                        isRegularApp: true,
+                        bundleIdentifier: "com.mavlessok.app",
+                        iconPNG: nil
+                    ),
+                    DiscoveredProcess(
+                        id: "Safari",
+                        name: "Safari",
+                        isRegularApp: true,
+                        bundleIdentifier: "com.apple.Safari",
+                        iconPNG: nil
+                    )
+                ]
+            },
+            backgroundNamesProvider: {
+                ["Mavlessok", "Python", "curl"]
+            }
+        )
+
+        let mockedListed = await providerScopedService.listProcesses()
+        #expect(mockedListed.map(\.id) == ["Safari", "curl", "Python"])
+        #expect(!mockedListed.contains { $0.id == "Mavlessok" || $0.bundleIdentifier == "com.mavlessok.app" })
+
+        // Verify live Darwin proc_listallpids / proc_pidpath skips self PID & executable when configured as com.mavlessok.app.
+        var ownPathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let pathLen = ownPathBuffer.withUnsafeMutableBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return Darwin.proc_pidpath(getpid(), base, UInt32(buf.count))
+        }
+        #expect(pathLen > 0)
+        let ownPath = ownPathBuffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        let ownBasename = URL(fileURLWithPath: ownPath).lastPathComponent
+        #expect(!ownBasename.isEmpty)
+
+        let liveSelfExcludedService = ProcessDiscoveryService(
+            selfBundleIdentifier: "com.mavlessok.app",
+            selfExecutableName: ownBasename,
+            selfPID: getpid()
+        )
+        let liveListed = await liveSelfExcludedService.listProcesses()
+        #expect(!liveListed.isEmpty)
+        #expect(!liveListed.contains { $0.id == ownBasename })
+    }
+
+    @Test("NetworkEventMonitor concurrent start calls cancel prior monitors and do not leak wake observers")
+    func networkEventMonitorConcurrentStartDoesNotLeak() async throws {
+        let notificationCenter = NotificationCenter()
+        let createdMonitors = OSAllocatedUnfairLock<[FakePathMonitor]>(initialState: [])
+        let wakeEvents = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let monitor = NetworkEventMonitor(
+            debounceInterval: .milliseconds(30),
+            pathMonitorFactory: {
+                let fake = FakePathMonitor()
+                createdMonitors.withLock { $0.append(fake) }
+                return fake
+            },
+            notificationCenter: notificationCenter
+        )
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    monitor.start { reason in
+                        if reason == .wake {
+                            wakeEvents.withLock { $0 += 1 }
+                        }
+                    }
+                }
+            }
+        }
+
+        let monitors = createdMonitors.withLock { $0 }
+        #expect(monitors.count == 16)
+        let activeCount = monitors.filter { !$0.isCancelled }.count
+        #expect(activeCount == 1)
+
+        // Exactly one NotificationCenter observer must remain active -> 1 wake notification yields 1 event.
+        notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(wakeEvents.withLock { $0 } == 1)
+
+        monitor.stop()
+        #expect(monitors.allSatisfy { $0.isCancelled })
+
+        notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(70))
+        #expect(wakeEvents.withLock { $0 } == 1)
+    }
 }
