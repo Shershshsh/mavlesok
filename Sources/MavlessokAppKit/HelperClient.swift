@@ -132,6 +132,7 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
         var nextRequestID: UInt64 = 1
         var pushSubscribers: [UUID: AsyncStream<HelperPushEvent>.Continuation] = [:]
         var connectionSubscribers: [UUID: AsyncStream<Bool>.Continuation] = [:]
+        var beforeConnectHook: (@Sendable () throws -> Void)?
     }
 
     public let configuration: HelperClientConfiguration
@@ -263,6 +264,14 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
     internal func initiateActiveSessionShutdownForTesting(explicit: Bool, reason: String) {
         let session = stateLock.withLock { $0.activeSession }
         session?.initiateShutdown(explicit: explicit, reason: reason)
+    }
+
+    internal func setBeforeConnectHookForTesting(_ hook: (@Sendable () throws -> Void)?) {
+        stateLock.withLock { $0.beforeConnectHook = hook }
+    }
+
+    internal var inFlightConnectIDForTesting: UUID? {
+        stateLock.withLock { $0.inFlightConnectTask?.id }
     }
 
     // MARK: - Socket Lifecycle
@@ -557,11 +566,14 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
                 accepted: Bool,
                 connSubscribers: [AsyncStream<Bool>.Continuation]
             ) in
-                if state.inFlightConnectTask?.id == connectID {
+                let isCurrentTask = state.inFlightConnectTask?.id == connectID
+                if isCurrentTask {
                     state.inFlightConnectTask = nil
                 }
-                guard state.wantsConnection, !state.isDisposed, !Task.isCancelled else {
-                    handleConnectFailureLocked(&state)
+                guard isCurrentTask, state.wantsConnection, !state.isDisposed, !Task.isCancelled else {
+                    if isCurrentTask {
+                        handleConnectFailureLocked(&state)
+                    }
                     return (false, [])
                 }
                 if let previous = state.activeSession, !previous.isShuttingDown {
@@ -594,17 +606,19 @@ public final class HelperClient: HelperControlling, @unchecked Sendable {
             stateLock.withLock { state in
                 if state.inFlightConnectTask?.id == connectID {
                     state.inFlightConnectTask = nil
+                    handleConnectFailureLocked(&state)
                 }
-                handleConnectFailureLocked(&state)
             }
             throw error
         }
     }
 
     private func openConnectedSocket(path: String) async throws -> (fd: Int32, stopReadFD: Int32, stopWriteFD: Int32) {
-        try await withCheckedThrowingContinuation { continuation in
+        let beforeHook = stateLock.withLock { $0.beforeConnectHook }
+        return try await withCheckedThrowingContinuation { continuation in
             connectQueue.async {
                 do {
+                    try beforeHook?()
                     let result = try Self.createAndConnectDescriptors(socketPath: path)
                     continuation.resume(returning: result)
                 } catch {

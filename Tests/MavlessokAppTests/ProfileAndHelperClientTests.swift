@@ -933,4 +933,123 @@ struct ProfileAndHelperClientTests {
         await server.stop()
         await context.session.shutdown()
     }
+
+    @Test("Superseded connect task cannot clear wantsConnection for subsequent connectSocket or reconnect")
+    func supersededConnectTaskPreservesNewConnectAndReconnect() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let context = try makeServerContext(root: root)
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger,
+            helperVersion: "1.0.0"
+        )
+        try await server.start()
+
+        // Case A: Superseded T1 succeeds socket open (hits L563 guard with Task.isCancelled) while T2 is active via connectSocket()
+        do {
+            let client = HelperClient(
+                configuration: HelperClientConfiguration(
+                    socketPath: socketPath,
+                    requestTimeout: 2.0,
+                    reconnectEnabled: false
+                )
+            )
+            let gate = DispatchSemaphore(value: 0)
+            let attemptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
+
+            client.setBeforeConnectHookForTesting {
+                let attempt = attemptCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    enteredContinuation.yield()
+                    gate.wait()
+                }
+            }
+
+            let t1 = Task {
+                try? await client.connectSocket()
+            }
+            for await _ in enteredStream { break }
+            let t1ID = try #require(client.inFlightConnectIDForTesting)
+
+            await client.disconnectSocket()
+            let t2 = Task {
+                try await client.connectSocket()
+            }
+            while client.inFlightConnectIDForTesting == nil || client.inFlightConnectIDForTesting == t1ID {
+                await Task.yield()
+            }
+
+            gate.signal()
+            await t1.value
+            try await t2.value
+
+            #expect(client.isConnected)
+            #expect(try await client.hello(appVersion: "1.0.0").helperVersion == "1.0.0")
+            await client.disconnectSocket()
+        }
+
+        // Case B: Superseded T1 throws from openConnectedSocket (hits L594 catch) while T2 is active via reconnect()
+        do {
+            let client = HelperClient(
+                configuration: HelperClientConfiguration(
+                    socketPath: socketPath,
+                    requestTimeout: 2.0,
+                    reconnectEnabled: false
+                )
+            )
+            let gate = DispatchSemaphore(value: 0)
+            let attemptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
+
+            client.setBeforeConnectHookForTesting {
+                let attempt = attemptCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    enteredContinuation.yield()
+                    gate.wait()
+                    throw HelperClientError.socketUnavailable(
+                        path: socketPath,
+                        errno: ECONNREFUSED,
+                        message: "Injected T1 failure"
+                    )
+                }
+            }
+
+            let t1 = Task {
+                try? await client.connectSocket()
+            }
+            for await _ in enteredStream { break }
+            let t1ID = try #require(client.inFlightConnectIDForTesting)
+
+            let reconnectTask = Task {
+                try await client.reconnect()
+            }
+            while client.inFlightConnectIDForTesting == nil || client.inFlightConnectIDForTesting == t1ID {
+                await Task.yield()
+            }
+
+            gate.signal()
+            await t1.value
+            try await reconnectTask.value
+
+            #expect(client.isConnected)
+            #expect(try await client.hello(appVersion: "1.0.0").helperVersion == "1.0.0")
+            await client.disconnectSocket()
+        }
+
+        await server.stop()
+        await context.session.shutdown()
+    }
 }
