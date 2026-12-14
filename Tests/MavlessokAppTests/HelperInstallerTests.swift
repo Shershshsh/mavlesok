@@ -181,6 +181,12 @@ struct HelperInstallerTests {
         let nonAppURL = URL(fileURLWithPath: "/Library/Developer/CommandLineTools/usr/bin", isDirectory: true)
         let cliPrefixes = HelperInstaller.defaultAllowedClientPrefixes(for: nonAppURL)
         #expect(cliPrefixes == ["/Applications/Mavlessok.app/"])
+
+        let controlCharAppURL = URL(fileURLWithPath: "/Users/Dev/Bad\n.app", isDirectory: true)
+        #expect(HelperInstaller.defaultAllowedClientPrefixes(for: controlCharAppURL) == ["/Applications/Mavlessok.app/"])
+
+        let rootTraversalURL = URL(fileURLWithPath: "/..", isDirectory: true)
+        #expect(HelperInstaller.defaultAllowedClientPrefixes(for: rootTraversalURL) == ["/Applications/Mavlessok.app/"])
     }
 
     @Test("buildInstallShellScript quotes special paths, stages .lst files, orders operations strictly, and passes sh -n")
@@ -442,28 +448,130 @@ struct HelperInstallerTests {
             #expect(message.contains("launchctl bootstrap failed"))
         }
 
-        // 4. Rejects unsafe install paths such as "/" before invoking osascript.
-        let unsafePaths = HelperInstallPaths(
-            label: "com.mavlessok.helper",
-            helperBinaryPath: "/",
-            applicationSupportDirectory: "/Library/Application Support/com.mavlessok.helper",
-            coresDirectory: "/Library/Application Support/com.mavlessok.helper/bin",
-            stateDirectory: "/Library/Application Support/com.mavlessok.helper",
-            logsDirectory: "/Library/Logs/mavlessok-helper",
-            socketDirectory: "/var/run/mavlessok",
-            socketPath: "/var/run/mavlessok/helper.sock",
-            launchDaemonPlistPath: "/Library/LaunchDaemons/com.mavlessok.helper.plist",
-            installedApplicationPrefix: "/Applications/Mavlessok.app/"
-        )
+        // 4. Rejects unsafe install paths (traversal, redundant slashes, control chars) pre-elevation.
         let neverCalledRunner = MockInstallerCommandRunner { _, _, _ in
             Issue.record("Runner must not be invoked for unsafe paths")
             return (0, "", "")
         }
-        await #expect(throws: HelperInstallerError.invalidInstallPath(name: "helperBinaryPath", path: "/")) {
-            try await HelperInstaller.uninstall(installPaths: unsafePaths, commandRunner: neverCalledRunner)
+
+        let validBundlePaths = HelperBundlePaths(
+            helperBinaryPath: "/tmp/helper",
+            singBoxBinaryPath: "/tmp/sing-box",
+            xrayBinaryPath: "/tmp/xray",
+            geositeDataPath: "/tmp/geosite.dat",
+            geoipDataPath: "/tmp/geoip.dat"
+        )
+
+        let maliciousInstallPaths = [
+            "/",
+            "//",
+            "/.",
+            "/..",
+            "/Library/..",
+            "/tmp/../etc",
+            "/tmp/./foo",
+            "/Library//Application Support",
+            "/tmp/bad\npath",
+            "/tmp/bad\rpath",
+            "/tmp/bad\0path",
+            "/tmp/bad\tpath",
+            "/tmp/bad\u{1B}path",
+            "/tmp/bad\u{7F}path"
+        ]
+
+        for badPath in maliciousInstallPaths {
+            let badPaths = HelperInstallPaths(
+                helperBinaryPath: badPath
+            )
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: "helperBinaryPath", path: badPath)) {
+                try await HelperInstaller.uninstall(installPaths: badPaths, commandRunner: neverCalledRunner)
+            }
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: "helperBinaryPath", path: badPath)) {
+                try await HelperInstaller.install(
+                    bundlePaths: validBundlePaths,
+                    allowedUID: 501,
+                    installPaths: badPaths,
+                    commandRunner: neverCalledRunner
+                )
+            }
+
+            let badBundle = HelperBundlePaths(
+                helperBinaryPath: badPath,
+                singBoxBinaryPath: "/tmp/sing-box",
+                xrayBinaryPath: "/tmp/xray",
+                geositeDataPath: "/tmp/geosite.dat",
+                geoipDataPath: "/tmp/geoip.dat"
+            )
+            await #expect(throws: HelperInstallerError.invalidBundlePath(name: "helperBinaryPath", path: badPath)) {
+                try await HelperInstaller.install(
+                    bundlePaths: badBundle,
+                    allowedUID: 501,
+                    commandRunner: neverCalledRunner
+                )
+            }
         }
 
-        // 5. Rejects invalid bundlePaths (relative path or newline) before invoking osascript.
+        // Also confirm all remaining HelperInstallPaths fields enforce traversal validation.
+        let otherFieldVariants: [(name: String, badValue: String, paths: HelperInstallPaths)] = [
+            ("applicationSupportDirectory", "/Library/..", HelperInstallPaths(applicationSupportDirectory: "/Library/..")),
+            ("coresDirectory", "//", HelperInstallPaths(coresDirectory: "//")),
+            ("stateDirectory", "/tmp/../etc", HelperInstallPaths(stateDirectory: "/tmp/../etc")),
+            ("logsDirectory", "/tmp/./logs", HelperInstallPaths(logsDirectory: "/tmp/./logs")),
+            ("socketDirectory", "/.", HelperInstallPaths(socketDirectory: "/.")),
+            ("socketPath", "/var//run/helper.sock", HelperInstallPaths(socketPath: "/var//run/helper.sock")),
+            ("launchDaemonPlistPath", "/Library/LaunchDaemons/..\n", HelperInstallPaths(launchDaemonPlistPath: "/Library/LaunchDaemons/..\n"))
+        ]
+        for variant in otherFieldVariants {
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: variant.name, path: variant.badValue)) {
+                try await HelperInstaller.uninstall(installPaths: variant.paths, commandRunner: neverCalledRunner)
+            }
+        }
+
+        // 5. Rejects unsafe installedApplicationPrefix and allowedClientPrefixes (traversal & control chars) pre-elevation.
+        let invalidPrefixes = [
+            "",
+            "/",
+            "//",
+            "/..",
+            "/Applications/..",
+            "/Applications//Mavlessok.app/",
+            "relative/App.app/",
+            "/Applications/Mavlessok.app/\n",
+            "/Applications/Mavlessok.app/\r",
+            "/Applications/Mavlessok.app/\0",
+            "/Applications/Mavlessok.app/\t",
+            "/Applications/Mavlessok.app/\u{1B}",
+            "/Applications/Mavlessok.app/\u{7F}"
+        ]
+
+        for badPrefix in invalidPrefixes {
+            let badInstallPrefixPaths = HelperInstallPaths(installedApplicationPrefix: badPrefix)
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: "installedApplicationPrefix", path: badPrefix)) {
+                try await HelperInstaller.install(
+                    bundle: bundle,
+                    allowedUID: 501,
+                    installPaths: badInstallPrefixPaths,
+                    commandRunner: neverCalledRunner
+                )
+            }
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: "installedApplicationPrefix", path: badPrefix)) {
+                try await HelperInstaller.uninstall(
+                    installPaths: badInstallPrefixPaths,
+                    commandRunner: neverCalledRunner
+                )
+            }
+
+            await #expect(throws: HelperInstallerError.invalidInstallPath(name: "allowedClientPrefix", path: badPrefix)) {
+                try await HelperInstaller.install(
+                    bundlePaths: validBundlePaths,
+                    allowedUID: 501,
+                    allowedClientPrefixes: ["/Applications/Mavlessok.app/", badPrefix],
+                    commandRunner: neverCalledRunner
+                )
+            }
+        }
+
+        // 6. Rejects invalid relative bundlePaths before invoking osascript.
         let invalidBundlePaths = HelperBundlePaths(
             helperBinaryPath: "relative/helper",
             singBoxBinaryPath: "/tmp/sing-box",

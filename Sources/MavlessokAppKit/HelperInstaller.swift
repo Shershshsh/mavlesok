@@ -527,6 +527,7 @@ public enum HelperInstaller: Sendable {
         commandRunner: any SystemCommandRunning = ProcessSystemCommandRunner(),
         timeout: Duration = defaultAuthorizationTimeout
     ) async throws {
+        try validateInstallPaths(installPaths)
         let bundlePaths = try resolveBundlePaths(in: bundle)
         let resolvedVersion = helperVersion ?? resolveAppVersion(in: bundle)
         let resolvedPrefixes = allowedClientPrefixes ?? defaultAllowedClientPrefixes(
@@ -557,6 +558,9 @@ public enum HelperInstaller: Sendable {
         try validateInstallPaths(installPaths)
         try validateBundlePaths(bundlePaths)
         try validateNonControlString(helperVersion, fieldName: "helperVersion", isBundleError: true)
+        for prefix in allowedClientPrefixes {
+            try validateSafeAbsolutePath(prefix, fieldName: "allowedClientPrefix", isBundleError: false)
+        }
 
         let script = buildInstallShellScript(
             bundlePaths: bundlePaths,
@@ -711,12 +715,7 @@ public enum HelperInstaller: Sendable {
     }
 
     private static func normalizeDirectoryPrefix(_ path: String) -> String? {
-        guard !path.isEmpty,
-              path.hasPrefix("/"),
-              !path.utf8.contains(0),
-              !path.contains("\n"),
-              !path.contains("\r")
-        else {
+        guard isSafeAbsolutePath(path) else {
             return nil
         }
         var cleaned = path
@@ -737,10 +736,9 @@ public enum HelperInstaller: Sendable {
     }
 
     private static func validateInstallPaths(_ paths: HelperInstallPaths) throws {
-        guard !paths.label.isEmpty,
-              !paths.label.contains("/"),
-              !paths.label.contains(where: \.isWhitespace),
-              !paths.label.utf8.contains(0)
+        try validateNonControlString(paths.label, fieldName: "label", isBundleError: false)
+        guard !paths.label.contains("/"),
+              !paths.label.contains(where: \.isWhitespace)
         else {
             throw HelperInstallerError.invalidInstallPath(name: "label", path: paths.label)
         }
@@ -753,7 +751,8 @@ public enum HelperInstaller: Sendable {
             ("logsDirectory", paths.logsDirectory),
             ("socketDirectory", paths.socketDirectory),
             ("socketPath", paths.socketPath),
-            ("launchDaemonPlistPath", paths.launchDaemonPlistPath)
+            ("launchDaemonPlistPath", paths.launchDaemonPlistPath),
+            ("installedApplicationPrefix", paths.installedApplicationPrefix)
         ]
 
         for field in pathFields {
@@ -780,15 +779,38 @@ public enum HelperInstaller: Sendable {
         }
     }
 
+    private static func isNonEmptyWithoutControlChars(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        return !value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    private static func isSafeAbsolutePath(_ path: String) -> Bool {
+        guard isNonEmptyWithoutControlChars(path),
+              path.hasPrefix("/"),
+              path != "/",
+              !path.contains("//")
+        else {
+            return false
+        }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty,
+              !components.contains("."),
+              !components.contains(".."),
+              URL(fileURLWithPath: path).standardized.path != "/"
+        else {
+            return false
+        }
+        return true
+    }
+
     private static func validateSafeAbsolutePath(
         _ path: String,
         fieldName: String,
         isBundleError: Bool
     ) throws {
-        guard !path.isEmpty, path != "/", path.hasPrefix("/") else {
+        guard isSafeAbsolutePath(path) else {
             throw pathValidationError(fieldName: fieldName, value: path, isBundleError: isBundleError)
         }
-        try validateNonControlString(path, fieldName: fieldName, isBundleError: isBundleError)
     }
 
     private static func validateNonControlString(
@@ -796,11 +818,7 @@ public enum HelperInstaller: Sendable {
         fieldName: String,
         isBundleError: Bool
     ) throws {
-        guard !value.isEmpty,
-              !value.utf8.contains(0),
-              !value.contains("\n"),
-              !value.contains("\r")
-        else {
+        guard isNonEmptyWithoutControlChars(value) else {
             throw pathValidationError(fieldName: fieldName, value: value, isBundleError: isBundleError)
         }
     }
