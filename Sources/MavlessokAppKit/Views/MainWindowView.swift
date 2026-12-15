@@ -157,6 +157,14 @@ public struct MainWindowView: View {
                 isShowingHelperSheet = true
             }
         }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: MavlessokAppNotifications.presentHelperSheet,
+                object: viewModel
+            )
+        ) { _ in
+            isShowingHelperSheet = true
+        }
         .sheet(item: $editorTarget) { target in
             let canEditURL: Bool = {
                 switch target {

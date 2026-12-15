@@ -54,7 +54,41 @@ public struct RussiaPackManager: Sendable {
         let rules: [Rule]
     }
 
-    public init() {}
+    private final class BundleToken {}
+
+    private let explicitBundleURL: URL?
+    private let explicitResourceURL: URL?
+    private let explicitExecutableURL: URL?
+    private let additionalSearchDirectories: [URL]
+    private let useDefaultSearchLocations: Bool
+
+    public init(
+        bundleURL: URL? = nil,
+        resourceURL: URL? = nil,
+        executableURL: URL? = nil,
+        additionalSearchDirectories: [URL] = [],
+        useDefaultSearchLocations: Bool = true
+    ) {
+        self.explicitBundleURL = bundleURL
+        self.explicitResourceURL = resourceURL
+        self.explicitExecutableURL = executableURL
+        self.additionalSearchDirectories = additionalSearchDirectories
+        self.useDefaultSearchLocations = useDefaultSearchLocations
+    }
+
+    public init(
+        bundle: Bundle,
+        additionalSearchDirectories: [URL] = [],
+        useDefaultSearchLocations: Bool = true
+    ) {
+        self.init(
+            bundleURL: bundle.bundleURL,
+            resourceURL: bundle.resourceURL,
+            executableURL: bundle.executableURL,
+            additionalSearchDirectories: additionalSearchDirectories,
+            useDefaultSearchLocations: useDefaultSearchLocations
+        )
+    }
 
     /// Validates a domain entry per `docs/02` §6: total length 1...253, each `.`-separated label 1...63 of `[a-zA-Z0-9_-]`.
     public static func isValidDomain(_ domain: String) -> Bool {
@@ -180,11 +214,171 @@ public struct RussiaPackManager: Sendable {
     }
 
     private func loadEmbeddedBaseDomains(resourceName: String) throws -> [String] {
-        guard let url = Bundle.module.url(forResource: resourceName, withExtension: "lst") else {
+        guard let url = resolveEmbeddedResourceURL(resourceName: resourceName, withExtension: "lst") else {
             throw RussiaPackError.missingEmbeddedResource("\(resourceName).lst")
         }
         let raw = try String(contentsOf: url, encoding: .utf8)
         return try parseList(raw)
+    }
+
+    private func resolveEmbeddedResourceURL(resourceName: String, withExtension ext: String) -> URL? {
+        let fileName = "\(resourceName).\(ext)"
+        let resourceBundleName = "mavlessok_MavlessokCore.bundle"
+
+        func isRegularFile(_ url: URL) -> Bool {
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+        }
+
+        func candidates(insideDirectory dir: URL) -> [URL] {
+            [
+                dir.appendingPathComponent(fileName, isDirectory: false),
+                dir.appendingPathComponent("\(resourceBundleName)/Contents/Resources/\(fileName)", isDirectory: false),
+                dir.appendingPathComponent("\(resourceBundleName)/\(fileName)", isDirectory: false)
+            ]
+        }
+
+        func firstMatch(in urls: [URL]) -> URL? {
+            for candidate in urls where isRegularFile(candidate) {
+                return candidate
+            }
+            return nil
+        }
+
+        // 1. Caller-supplied search directories (e.g., helper --cores-dir or unit tests).
+        for directory in additionalSearchDirectories {
+            if let match = firstMatch(in: candidates(insideDirectory: directory)) {
+                return match
+            }
+        }
+
+        // 2. Explicit bundle / resource / executable URLs (used for packaged layout testing or custom bundles).
+        if let explicitResourceURL {
+            if let match = firstMatch(in: candidates(insideDirectory: explicitResourceURL)) {
+                return match
+            }
+        }
+        if let explicitBundleURL {
+            if let bundle = Bundle(url: explicitBundleURL),
+               let url = bundle.url(forResource: resourceName, withExtension: ext),
+               isRegularFile(url)
+            {
+                return url
+            }
+            let explicitCandidates = [
+                explicitBundleURL.appendingPathComponent("Contents/Resources/\(fileName)", isDirectory: false),
+                explicitBundleURL.appendingPathComponent("Contents/Resources/\(resourceBundleName)/Contents/Resources/\(fileName)", isDirectory: false),
+                explicitBundleURL.appendingPathComponent("Contents/Resources/\(resourceBundleName)/\(fileName)", isDirectory: false)
+            ] + candidates(insideDirectory: explicitBundleURL)
+            if let match = firstMatch(in: explicitCandidates) {
+                return match
+            }
+        }
+        if let explicitExecutableURL {
+            let execDir = explicitExecutableURL.deletingLastPathComponent()
+            let siblingResources = execDir.appendingPathComponent("../Resources/\(fileName)", isDirectory: false).standardizedFileURL
+            if let match = firstMatch(in: [siblingResources] + candidates(insideDirectory: execDir)) {
+                return match
+            }
+        }
+
+        guard useDefaultSearchLocations else {
+            return nil
+        }
+
+        // 3. Packaged app Bundle.main Resources & Contents/Resources/mavlessok_MavlessokCore.bundle.
+        if let mainDirectURL = Bundle.main.url(forResource: resourceName, withExtension: ext),
+           isRegularFile(mainDirectURL)
+        {
+            return mainDirectURL
+        }
+        if let mainResourceURL = Bundle.main.resourceURL {
+            if let match = firstMatch(in: candidates(insideDirectory: mainResourceURL)) {
+                return match
+            }
+        }
+        let mainBundleURL = Bundle.main.bundleURL
+        let mainBundleCandidates = [
+            mainBundleURL.appendingPathComponent("Contents/Resources/\(fileName)", isDirectory: false),
+            mainBundleURL.appendingPathComponent("Contents/Resources/\(resourceBundleName)/Contents/Resources/\(fileName)", isDirectory: false),
+            mainBundleURL.appendingPathComponent("Contents/Resources/\(resourceBundleName)/\(fileName)", isDirectory: false)
+        ] + candidates(insideDirectory: mainBundleURL)
+        if let match = firstMatch(in: mainBundleCandidates) {
+            return match
+        }
+
+        // 4. Executable sibling directories, ../Resources, helper --cores-dir CLI flag, and standard helper bin.
+        var executableDirs: [URL] = []
+        if let mainExecDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            executableDirs.append(mainExecDir)
+        }
+        if let argv0 = CommandLine.arguments.first, !argv0.isEmpty {
+            let resolvedExecDir = URL(fileURLWithPath: argv0).resolvingSymlinksInPath().deletingLastPathComponent()
+            executableDirs.append(resolvedExecDir)
+        }
+        for execDir in executableDirs {
+            let parentResources = execDir.appendingPathComponent("../Resources/\(fileName)", isDirectory: false).standardizedFileURL
+            if let match = firstMatch(in: [parentResources] + candidates(insideDirectory: execDir)) {
+                return match
+            }
+        }
+
+        if let coresDirArg = commandLineOptionValue(named: "--cores-dir") {
+            let coresDirURL = URL(fileURLWithPath: coresDirArg, isDirectory: true)
+            if let match = firstMatch(in: candidates(insideDirectory: coresDirURL)) {
+                return match
+            }
+        }
+
+        let standardHelperBin = URL(
+            fileURLWithPath: "/Library/Application Support/com.mavlessok.helper/bin",
+            isDirectory: true
+        )
+        if let match = firstMatch(in: candidates(insideDirectory: standardHelperBin)) {
+            return match
+        }
+
+        // 5. Loaded bundles (including .xctest / swiftpm test bundles sitting beside mavlessok_MavlessokCore.bundle).
+        let loadedBundles = [Bundle(for: BundleToken.self)] + Bundle.allBundles
+        for bundle in loadedBundles {
+            if let url = bundle.url(forResource: resourceName, withExtension: ext),
+               isRegularFile(url)
+            {
+                return url
+            }
+            var bundleDirCandidates: [URL] = []
+            if let resourceURL = bundle.resourceURL {
+                bundleDirCandidates.append(contentsOf: candidates(insideDirectory: resourceURL))
+            }
+            bundleDirCandidates.append(contentsOf: candidates(insideDirectory: bundle.bundleURL))
+            bundleDirCandidates.append(
+                contentsOf: candidates(insideDirectory: bundle.bundleURL.deletingLastPathComponent())
+            )
+            if let match = firstMatch(in: bundleDirCandidates) {
+                return match
+            }
+        }
+
+        // 6. Only invoke SwiftPM's Bundle.module accessor when the bundle actually exists at Bundle.main root,
+        // so packaged .app bundles and /Library/PrivilegedHelperTools binaries NEVER hit Bundle.module's fatalError.
+        let mainRootBundlePath = mainBundleURL.appendingPathComponent(resourceBundleName, isDirectory: true).path
+        if FileManager.default.fileExists(atPath: mainRootBundlePath),
+           let moduleURL = Bundle.module.url(forResource: resourceName, withExtension: ext),
+           isRegularFile(moduleURL)
+        {
+            return moduleURL
+        }
+
+        return nil
+    }
+
+    private func commandLineOptionValue(named flag: String) -> String? {
+        let args = CommandLine.arguments
+        guard let index = args.firstIndex(of: flag), index + 1 < args.count else {
+            return nil
+        }
+        let value = args[index + 1]
+        return value.isEmpty ? nil : value
     }
 
     private func validatePayloadSize(_ raw: String) throws {
