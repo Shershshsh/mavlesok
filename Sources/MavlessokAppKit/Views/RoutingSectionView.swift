@@ -92,6 +92,21 @@ public struct RoutingSectionView: View {
             )
             .frame(width: 0, height: 0)
         )
+        .onChange(of: selectedTab) { _, newTab in
+            if newTab != .domains {
+                isDomainInputFocused = false
+            }
+        }
+        .onChange(of: viewModel.routingMode) { _, newMode in
+            if newMode != .rule {
+                isDomainInputFocused = false
+                focusedField = nil
+            }
+        }
+        .onDisappear {
+            isDomainInputFocused = false
+            focusedField = nil
+        }
         .sheet(item: $bulkImportKind) { kind in
             BulkImportSheet(kind: kind, routingViewModel: viewModel)
         }
@@ -278,6 +293,9 @@ public struct RoutingSectionView: View {
                     _ = viewModel.removeDomain(domain)
                 }
             )
+        }
+        .onDisappear {
+            isDomainInputFocused = false
         }
     }
 
@@ -541,7 +559,7 @@ public struct RoutingSectionView: View {
 
 // MARK: - AppKit Multiline Paste TextField
 
-private struct PasteInterceptingTextField: NSViewRepresentable {
+internal struct PasteInterceptingTextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
     @Binding var isFocused: Bool
@@ -554,13 +572,7 @@ private struct PasteInterceptingTextField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PasteInterceptingNSTextField {
         let field = PasteInterceptingNSTextField()
-        field.delegate = context.coordinator
-        field.onMultilinePaste = { pasted in
-            context.coordinator.parent.onMultilinePaste(pasted)
-        }
-        field.onFocusChange = { focused in
-            context.coordinator.parent.isFocused = focused
-        }
+        installCallbacks(on: field, coordinator: context.coordinator)
         configureAppearance(field)
         field.stringValue = text
         return field
@@ -568,18 +580,43 @@ private struct PasteInterceptingTextField: NSViewRepresentable {
 
     func updateNSView(_ nsView: PasteInterceptingNSTextField, context: Context) {
         context.coordinator.parent = self
-        nsView.onMultilinePaste = { pasted in
-            context.coordinator.parent.onMultilinePaste(pasted)
-        }
-        nsView.onFocusChange = { focused in
-            context.coordinator.parent.isFocused = focused
-        }
+        installCallbacks(on: nsView, coordinator: context.coordinator)
 
         if nsView.stringValue != text {
             nsView.stringValue = text
             if let editor = nsView.currentEditor() {
                 editor.string = text
             }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: PasteInterceptingNSTextField, coordinator: Coordinator) {
+        coordinator.isDismantled = true
+        nsView.delegate = nil
+        nsView.onMultilinePaste = nil
+        nsView.onFocusChange = nil
+        nsView.clearFieldEditorCallbacks()
+
+        if coordinator.lastReportedFocus {
+            coordinator.lastReportedFocus = false
+            let isFocusedBinding = coordinator.parent.$isFocused
+            DispatchQueue.main.async {
+                if isFocusedBinding.wrappedValue {
+                    isFocusedBinding.wrappedValue = false
+                }
+            }
+        }
+    }
+
+    func installCallbacks(on field: PasteInterceptingNSTextField, coordinator: Coordinator) {
+        coordinator.isDismantled = false
+        field.delegate = coordinator
+        field.onMultilinePaste = { [weak coordinator] pasted in
+            guard let coordinator, !coordinator.isDismantled else { return }
+            coordinator.parent.onMultilinePaste(pasted)
+        }
+        field.onFocusChange = { [weak coordinator] focused in
+            coordinator?.handleFocusChange(focused)
         }
     }
 
@@ -609,21 +646,27 @@ private struct PasteInterceptingTextField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PasteInterceptingTextField
+        var isDismantled = false
+        var lastReportedFocus = false
 
         init(parent: PasteInterceptingTextField) {
             self.parent = parent
         }
 
+        func handleFocusChange(_ focused: Bool) {
+            scheduleFocusUpdate(focused)
+        }
+
         func controlTextDidBeginEditing(_ obj: Notification) {
-            parent.isFocused = true
+            scheduleFocusUpdate(true)
         }
 
         func controlTextDidEndEditing(_ obj: Notification) {
-            parent.isFocused = false
+            scheduleFocusUpdate(false)
         }
 
         func controlTextDidChange(_ obj: Notification) {
-            guard let field = obj.object as? NSTextField else { return }
+            guard !isDismantled, let field = obj.object as? NSTextField else { return }
             let updated = field.stringValue
             if RoutingSectionView.shouldAutoSubmitMultilinePaste(updated) {
                 field.stringValue = ""
@@ -640,16 +683,29 @@ private struct PasteInterceptingTextField: NSViewRepresentable {
             textView: NSTextView,
             doCommandBy commandSelector: Selector
         ) -> Bool {
+            guard !isDismantled else { return false }
             if commandSelector == #selector(NSResponder.insertNewline(_:)) {
                 parent.onSubmit()
                 return true
             }
             return false
         }
+
+        private func scheduleFocusUpdate(_ focused: Bool) {
+            guard !isDismantled, lastReportedFocus != focused else { return }
+            lastReportedFocus = focused
+            let isFocusedBinding = parent.$isFocused
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                if isFocusedBinding.wrappedValue != focused {
+                    isFocusedBinding.wrappedValue = focused
+                }
+            }
+        }
     }
 }
 
-private final class PasteInterceptingNSTextField: NSTextField {
+internal final class PasteInterceptingNSTextField: NSTextField {
     var onMultilinePaste: ((String) -> Void)?
     var onFocusChange: ((Bool) -> Void)?
 
@@ -670,24 +726,45 @@ private final class PasteInterceptingNSTextField: NSTextField {
         }
         return accepted
     }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            onFocusChange?(false)
+        }
+    }
+
+    func clearFieldEditorCallbacks() {
+        (cell as? PasteInterceptingTextFieldCell)?.clearCallbacks()
+    }
 }
 
 private final class PasteInterceptingTextFieldCell: NSTextFieldCell {
-    private lazy var customFieldEditor: PasteInterceptingFieldEditor = {
+    private var customFieldEditor: PasteInterceptingFieldEditor?
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        let editor = customFieldEditor ?? makeFieldEditor()
+        customFieldEditor = editor
+        if let field = controlView as? PasteInterceptingNSTextField {
+            editor.onMultilinePaste = field.onMultilinePaste
+        } else {
+            editor.onMultilinePaste = nil
+        }
+        editor.insertionPointColor = MavlessokTheme.Tokens.text.nsColor
+        return editor
+    }
+
+    func clearCallbacks() {
+        customFieldEditor?.onMultilinePaste = nil
+    }
+
+    private func makeFieldEditor() -> PasteInterceptingFieldEditor {
         let editor = PasteInterceptingFieldEditor(frame: .zero)
         editor.isFieldEditor = true
         editor.isRichText = false
         editor.importsGraphics = false
         editor.allowsUndo = true
         return editor
-    }()
-
-    override func fieldEditor(for controlView: NSView) -> NSTextView? {
-        if let field = controlView as? PasteInterceptingNSTextField {
-            customFieldEditor.onMultilinePaste = field.onMultilinePaste
-        }
-        customFieldEditor.insertionPointColor = MavlessokTheme.Tokens.text.nsColor
-        return customFieldEditor
     }
 }
 

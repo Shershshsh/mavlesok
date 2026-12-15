@@ -243,6 +243,142 @@ struct ViewsAndThemeTests {
         #expect(MavlessokTone.direct == .accent)
         monitorVM.stopPolling()
     }
+
+    @Test("Round 1: ConnectionMonitorView toolbar fits within 400x440 minimum size without horizontal overflow")
+    @MainActor
+    func round1ConnectionMonitorFitsMinimumWidth() throws {
+        let helper = PreviewHelperController()
+        let monitorVM = MonitorViewModel(helperClient: helper, processDiscovery: PreviewProcessDiscoverer())
+        monitorVM.applyConnections(
+            [
+                ConnectionSnapshot(
+                    id: "c1",
+                    startDate: Date().addingTimeInterval(-30),
+                    upload: 512,
+                    download: 4096,
+                    chains: ["proxy"],
+                    rule: "domain_suffix:youtube.com",
+                    metadata: ConnectionMetadata(
+                        network: "tcp",
+                        host: "youtube.com",
+                        destinationIP: "142.250.74.14",
+                        destinationPort: 443,
+                        processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+                    )
+                )
+            ],
+            sessionID: 1,
+            regularProcessIDs: ["Safari"]
+        )
+
+        let hosting = NSHostingView(rootView: ConnectionMonitorView(viewModel: monitorVM))
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 440))
+        container.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: container.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        container.layoutSubtreeIfNeeded()
+
+        #expect(hosting.bounds.width <= 400.5)
+        #expect(hosting.bounds.height >= 440)
+        #expect(maxSubtreeRightEdge(in: hosting) <= 401.0)
+        monitorVM.stopPolling()
+    }
+
+    @Test("Round 1: PasteInterceptingTextField dismantles cleanly without synchronous state mutation and clears stale focus")
+    @MainActor
+    func round1PasteInterceptingTextFieldDismantleSafety() async throws {
+        var textValue = ""
+        var isFocused = false
+        var synchronousWrites = 0
+
+        let field = PasteInterceptingTextField(
+            placeholder: "youtube.com",
+            text: Binding(get: { textValue }, set: { textValue = $0 }),
+            isFocused: Binding(
+                get: { isFocused },
+                set: {
+                    isFocused = $0
+                    synchronousWrites += 1
+                }
+            ),
+            onSubmit: {},
+            onMultilinePaste: { _ in }
+        )
+
+        let coordinator = field.makeCoordinator()
+        let nsView = PasteInterceptingNSTextField()
+        field.installCallbacks(on: nsView, coordinator: coordinator)
+
+        // Focus begins editing -> updates asynchronously without mutating synchronously inside AppKit callback.
+        coordinator.controlTextDidBeginEditing(
+            Notification(name: NSControl.textDidBeginEditingNotification, object: nsView)
+        )
+        #expect(synchronousWrites == 0)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(isFocused == true)
+        #expect(coordinator.lastReportedFocus == true)
+
+        // Dismantle clears delegate/callbacks immediately and resets stale focus asynchronously.
+        let writesBeforeDismantle = synchronousWrites
+        PasteInterceptingTextField.dismantleNSView(nsView, coordinator: coordinator)
+        #expect(coordinator.isDismantled == true)
+        #expect(nsView.delegate == nil)
+        #expect(nsView.onMultilinePaste == nil)
+        #expect(nsView.onFocusChange == nil)
+        #expect(synchronousWrites == writesBeforeDismantle)
+
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(isFocused == false)
+
+        // Late AppKit notifications after dismantle must be ignored.
+        coordinator.controlTextDidBeginEditing(
+            Notification(name: NSControl.textDidBeginEditingNotification, object: nsView)
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(isFocused == false)
+    }
+
+    @Test("Round 1: RoutingSectionView survives hosting mode switches (.rule -> .global -> .rule) cleanly")
+    @MainActor
+    func round1RoutingSectionModeSwitchHosting() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mavlessok-routing-r1-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let routingVM = RoutingViewModel(
+            rulesFileURL: tempRoot.appendingPathComponent("routing.json"),
+            processDiscovery: PreviewProcessDiscoverer()
+        )
+        #expect(routingVM.routingMode == .rule)
+
+        let hosting = NSHostingView(rootView: RoutingSectionView(viewModel: routingVM))
+        hosting.frame = NSRect(x: 0, y: 0, width: 432, height: 420)
+        hosting.layoutSubtreeIfNeeded()
+
+        #expect(routingVM.setRoutingMode(.global))
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(20))
+
+        #expect(routingVM.setRoutingMode(.rule))
+        hosting.layoutSubtreeIfNeeded()
+        hosting.removeFromSuperview()
+    }
+
+    @MainActor
+    private func maxSubtreeRightEdge(in view: NSView, relativeTo root: NSView? = nil) -> CGFloat {
+        let originRoot = root ?? view
+        var maxX = originRoot.convert(view.bounds, from: view).maxX
+        for subview in view.subviews {
+            maxX = max(maxX, maxSubtreeRightEdge(in: subview, relativeTo: originRoot))
+        }
+        return maxX
+    }
 }
 
 // MARK: - Minimal Test Doubles

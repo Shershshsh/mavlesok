@@ -142,30 +142,51 @@ public struct ConnectionMonitorView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .frame(width: 155)
+                .frame(minWidth: 120, idealWidth: 150, maxWidth: 155)
             }
 
             if !viewModel.observedProcesses.isEmpty {
                 observedProcessChips
             }
 
-            HStack(spacing: 8) {
-                Picker("Маршрут", selection: $viewModel.routeFilter) {
-                    ForEach(MonitorRouteFilter.allCases) { filter in
-                        Text(filter.title).tag(filter)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    routeFilterPicker
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Spacer(minLength: 4)
+
+                    sortButtonsRow
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    routeFilterPicker
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 4) {
+                        sortButtonsRow
+                        Spacer(minLength: 0)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 300)
+            }
+        }
+    }
 
-                Spacer(minLength: 4)
+    private var routeFilterPicker: some View {
+        Picker("Маршрут", selection: $viewModel.routeFilter) {
+            ForEach(MonitorRouteFilter.allCases) { filter in
+                Text(filter.title).tag(filter)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
 
-                HStack(spacing: 4) {
-                    ForEach(MonitorSortKey.allCases) { key in
-                        sortButton(for: key)
-                    }
-                }
+    private var sortButtonsRow: some View {
+        HStack(spacing: 4) {
+            ForEach(MonitorSortKey.allCases) { key in
+                sortButton(for: key)
             }
         }
     }
@@ -230,6 +251,8 @@ public struct ConnectionMonitorView: View {
                 }
             }
             .font(MavlessokTheme.Typography.captionMedium)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(isActive ? MavlessokTheme.Colors.accent : MavlessokTheme.Colors.textSecondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
