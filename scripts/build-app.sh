@@ -43,9 +43,11 @@ done
 SWIFT_COMMON_FLAGS=(-c release -Xswiftc -warnings-as-errors)
 
 # Inside sandboxed environments where ~/Library/Caches is read-only, redirect SwiftPM/Clang caches to /tmp.
-if [[ -n "${MAVLESSOK_SWIFT_BUILD_SANDBOX:-}" ]] && [[ "${MAVLESSOK_SWIFT_BUILD_SANDBOX}" == "0" ]]; then
+if [[ "${MAVLESSOK_SWIFT_BUILD_SANDBOX:-}" == "1" ]]; then
   USE_TMP_SANDBOX_CACHE=1
-elif [[ ! -w "${HOME}/Library/Caches" ]] 2>/dev/null; then
+elif [[ "${MAVLESSOK_SWIFT_BUILD_SANDBOX:-}" == "0" ]]; then
+  USE_TMP_SANDBOX_CACHE=0
+elif [[ -z "${HOME:-}" || ! -w "${HOME:-}/Library/Caches" ]] 2>/dev/null; then
   USE_TMP_SANDBOX_CACHE=1
 else
   USE_TMP_SANDBOX_CACHE=0
@@ -54,8 +56,9 @@ fi
 if [[ "${USE_TMP_SANDBOX_CACHE}" -eq 1 ]]; then
   export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/mavlessok-clang-cache}"
   export SWIFT_MODULE_CACHE_PATH="${SWIFT_MODULE_CACHE_PATH:-/tmp/mavlessok-swift-cache}"
-  mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${SWIFT_MODULE_CACHE_PATH}" /tmp/mavlessok-spm-cache
-  SWIFT_COMMON_FLAGS+=(--disable-sandbox --manifest-cache local --cache-path "${SWIFTPM_CACHE_PATH:-/tmp/mavlessok-spm-cache}")
+  SWIFTPM_CACHE_DIR="${SWIFTPM_CACHE_PATH:-/tmp/mavlessok-spm-cache}"
+  mkdir -p "${CLANG_MODULE_CACHE_PATH}" "${SWIFT_MODULE_CACHE_PATH}" "${SWIFTPM_CACHE_DIR}"
+  SWIFT_COMMON_FLAGS+=(--disable-sandbox --manifest-cache local --cache-path "${SWIFTPM_CACHE_DIR}")
 fi
 
 echo "==> Building MavlessokHelper and MavlessokApp (release)..."

@@ -428,6 +428,10 @@ public final class PosixCoreProcess: CoreProcessProtocol, @unchecked Sendable {
         stateLock.withLock { $0.accessLogParser?.snapshot() ?? [] }
     }
 
+    internal var isStopRequestedForTesting: Bool {
+        stateLock.withLock { $0.stopRequested }
+    }
+
     public func stop() async {
         enum StopAction {
             case alreadyDone

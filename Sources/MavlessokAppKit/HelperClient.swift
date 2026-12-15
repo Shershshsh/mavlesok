@@ -851,6 +851,8 @@ internal final class SocketSession: @unchecked Sendable {
     private let writeGroup = DispatchGroup()
 
     init(fd: Int32, stopReadFD: Int32, stopWriteFD: Int32, maxFrameBytes: Int) {
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         self.maxFrameBytes = maxFrameBytes
         self.lock = OSAllocatedUnfairLock(
             initialState: State(fd: fd, stopReadFD: stopReadFD, stopWriteFD: stopWriteFD)
@@ -983,7 +985,12 @@ internal final class SocketSession: @unchecked Sendable {
             defer { self.writeGroup.leave() }
 
             let fd = self.lock.withLock { state -> Int32 in
-                guard !state.shuttingDown, !state.closed else { return -1 }
+                guard !state.shuttingDown,
+                      !state.closed,
+                      state.pendingRequests[requestID] != nil
+                else {
+                    return -1
+                }
                 return state.fd
             }
             guard fd >= 0 else {

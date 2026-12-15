@@ -136,7 +136,8 @@ public final class DnsProbeClient: DnsProbeTransport, Sendable {
             throw DnsProbeError.socketFailed(operation: "send", errno: EMSGSIZE)
         }
 
-        let timeoutNanos = Int64(max(1.0, timeoutSeconds * 1_000_000_000.0))
+        let clampedSeconds = min(max(1e-6, timeoutSeconds), 86_400.0 * 365.0)
+        let timeoutNanos = Int64(max(1.0, clampedSeconds * 1_000_000_000.0))
         let deadline = ContinuousClock.now + Duration.nanoseconds(timeoutNanos)
         let cancelReadFD = cancelPipe.readDescriptor
 

@@ -202,7 +202,7 @@ public enum SystemNetworkParsers: Sendable {
         }
 
         let rounded = ceil(value)
-        guard rounded <= Double(Int.max) else {
+        guard rounded < Double(Int.max) else {
             return nil
         }
         return max(1, Int(rounded))

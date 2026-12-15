@@ -83,9 +83,16 @@ public final class UnixSocketServer: @unchecked Sendable {
             var stopPipeClosed: Bool = false
         }
 
+        enum EnqueueEnvelopeResult {
+            case enqueued
+            case dropped
+            case terminated
+        }
+
         private struct TaskState: Sendable {
             var pushTask: Task<Void, Never>?
-            var inFlightCommands: [UUID: Task<Void, Never>] = [:]
+            var commandTask: Task<Void, Never>?
+            var commandContinuation: AsyncStream<IPCEnvelope>.Continuation?
             var lifecycleFinished: Bool = false
             var lifecycleContinuations: [CheckedContinuation<Void, Never>] = []
         }
@@ -154,22 +161,43 @@ public final class UnixSocketServer: @unchecked Sendable {
             }
         }
 
-        func trackCommandTask(_ taskID: UUID, _ task: Task<Void, Never>) {
+        func setCommandPipeline(
+            continuation: AsyncStream<IPCEnvelope>.Continuation,
+            task: Task<Void, Never>
+        ) {
             let shouldCancel = taskLock.withLock { state -> Bool in
                 if lifecycleLock.withLock({ $0.shuttingDown || $0.closed }) {
                     return true
                 }
-                state.inFlightCommands[taskID] = task
+                state.commandContinuation = continuation
+                state.commandTask = task
                 return false
             }
             if shouldCancel {
+                continuation.finish()
                 task.cancel()
             }
         }
 
-        func untrackCommandTask(_ taskID: UUID) {
-            _ = taskLock.withLock { state in
-                state.inFlightCommands.removeValue(forKey: taskID)
+        func enqueueEnvelope(_ envelope: IPCEnvelope) -> EnqueueEnvelopeResult {
+            let continuation = taskLock.withLock { state -> AsyncStream<IPCEnvelope>.Continuation? in
+                guard !lifecycleLock.withLock({ $0.shuttingDown || $0.closed }) else {
+                    return nil
+                }
+                return state.commandContinuation
+            }
+            guard let continuation else {
+                return .terminated
+            }
+            switch continuation.yield(envelope) {
+            case .enqueued:
+                return .enqueued
+            case .dropped:
+                return .dropped
+            case .terminated:
+                return .terminated
+            @unknown default:
+                return .dropped
             }
         }
 
@@ -210,15 +238,20 @@ public final class UnixSocketServer: @unchecked Sendable {
                 _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
             }
 
-            let tasksToCancel = taskLock.withLock { state -> (Task<Void, Never>?, [Task<Void, Never>]) in
+            let toCancel = taskLock.withLock { state -> (
+                push: Task<Void, Never>?,
+                command: Task<Void, Never>?,
+                continuation: AsyncStream<IPCEnvelope>.Continuation?
+            ) in
                 let push = state.pushTask
-                let commands = Array(state.inFlightCommands.values)
-                return (push, commands)
+                let command = state.commandTask
+                let continuation = state.commandContinuation
+                state.commandContinuation = nil
+                return (push, command, continuation)
             }
-            tasksToCancel.0?.cancel()
-            for task in tasksToCancel.1 {
-                task.cancel()
-            }
+            toCancel.continuation?.finish()
+            toCancel.push?.cancel()
+            toCancel.command?.cancel()
         }
 
         func runReaderLoop(
@@ -319,11 +352,14 @@ public final class UnixSocketServer: @unchecked Sendable {
         func finishAndAwaitPushAndCommands() async {
             initiateShutdown()
 
-            let pushTask = taskLock.withLock { state -> Task<Void, Never>? in
-                state.pushTask
+            let tasks = taskLock.withLock { state -> (push: Task<Void, Never>?, command: Task<Void, Never>?) in
+                (state.pushTask, state.commandTask)
             }
-            if let pushTask {
+            if let pushTask = tasks.push {
                 _ = await pushTask.value
+            }
+            if let commandTask = tasks.command {
+                _ = await commandTask.value
             }
 
             await waitForPendingWrites()
@@ -1004,7 +1040,7 @@ public final class UnixSocketServer: @unchecked Sendable {
 
         if !allowedClientExecutablePrefixes.isEmpty {
             let matchesPrefix = allowedClientExecutablePrefixes.contains { prefix in
-                executablePath.hasPrefix(prefix)
+                Self.executablePath(executablePath, matchesPrefix: prefix)
             }
             guard matchesPrefix else {
                 return .failure("peer executable '\(executablePath)' (PID \(peerPID)) outside allowed prefixes")
@@ -1012,6 +1048,31 @@ public final class UnixSocketServer: @unchecked Sendable {
         }
 
         return .success(VerifiedPeer(uid: cred.cr_uid, pid: peerPID, executablePath: executablePath))
+    }
+
+    internal static func executablePath(_ executablePath: String, matchesPrefix rawPrefix: String) -> Bool {
+        guard !rawPrefix.isEmpty,
+              !rawPrefix.utf8.contains(0),
+              rawPrefix.hasPrefix("/")
+        else {
+            return false
+        }
+        let prefixComponents = rawPrefix.split(separator: "/", omittingEmptySubsequences: true)
+        guard !prefixComponents.isEmpty,
+              !prefixComponents.contains("."),
+              !prefixComponents.contains("..")
+        else {
+            return false
+        }
+        if rawPrefix.hasSuffix("/") {
+            var dirPrefix = rawPrefix
+            while dirPrefix.count > 1 && dirPrefix.hasSuffix("/") {
+                dirPrefix.removeLast()
+            }
+            let normalizedDirPrefix = dirPrefix + "/"
+            return executablePath.hasPrefix(normalizedDirPrefix)
+        }
+        return executablePath == rawPrefix || executablePath.hasPrefix(rawPrefix + "/")
     }
 
     private func startAuthenticatedClient(fd: Int32, peerUID: uid_t, peerPID: pid_t, executablePath: String) {
@@ -1071,19 +1132,43 @@ public final class UnixSocketServer: @unchecked Sendable {
             }
             client.setPushTask(pushTask)
 
+            // Process incoming IPC commands sequentially in exact frame-arrival order through a single consumer Task.
+            let (commandStream, commandContinuation) = AsyncStream.makeStream(
+                of: IPCEnvelope.self,
+                bufferingPolicy: .bufferingOldest(512)
+            )
+            let commandTask = Task { [weak self] in
+                for await envelope in commandStream {
+                    guard let self, !Task.isCancelled, !client.isShuttingDown else { break }
+                    let reply = await self.handleCommandEnvelope(envelope, peerUID: peerUID)
+                    guard !Task.isCancelled, !client.isShuttingDown else { break }
+                    let sent = await client.sendEnvelope(reply)
+                    if !sent {
+                        break
+                    }
+                }
+            }
+            client.setCommandPipeline(continuation: commandContinuation, task: commandTask)
+
             await client.runReaderLoop(
                 maxFrameBytes: maxFrameBytes,
-                onEnvelope: { [weak self] envelope in
-                    guard let self else { return }
-                    let cmdID = UUID()
-                    let task = Task { [weak self] in
-                        defer { client.untrackCommandTask(cmdID) }
-                        guard let self, !Task.isCancelled, !client.isShuttingDown else { return }
-                        let reply = await self.handleCommandEnvelope(envelope, peerUID: peerUID)
-                        guard !Task.isCancelled, !client.isShuttingDown else { return }
-                        _ = await client.sendEnvelope(reply)
+                onEnvelope: { envelope in
+                    switch client.enqueueEnvelope(envelope) {
+                    case .enqueued, .terminated:
+                        break
+                    case .dropped:
+                        _ = client.sendEnvelopeSync(
+                            IPCEnvelope(
+                                id: envelope.id,
+                                message: .error(
+                                    IPCErrorPayload(
+                                        code: "too_many_requests",
+                                        message: "Too many pipelined IPC commands in flight."
+                                    )
+                                )
+                            )
+                        )
                     }
-                    client.trackCommandTask(cmdID, task)
                 },
                 onMalformedFrame: { error in
                     _ = client.sendEnvelopeSync(
@@ -1696,11 +1781,8 @@ public struct HelperConfiguration: Equatable, Sendable {
 
             switch arg {
             case "--socket-path":
-                let value = try requireValue(for: arg)
+                let value = try Self.validateAbsolutePathFlag(try requireValue(for: arg), flag: arg)
                 let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
-                guard value.hasPrefix("/"), !value.utf8.contains(0) else {
-                    throw HelperCLIError.invalidValue(flag: arg, value: value, reason: "Socket path must be absolute.")
-                }
                 guard value.utf8.count <= maxSunPath else {
                     throw HelperCLIError.invalidValue(
                         flag: arg,
@@ -1718,13 +1800,13 @@ public struct HelperConfiguration: Equatable, Sendable {
                 explicitAllowedUID = uid_t(parsed)
 
             case "--cores-dir":
-                coresDirectoryPath = try requireValue(for: arg)
+                coresDirectoryPath = try Self.validateAbsolutePathFlag(try requireValue(for: arg), flag: arg)
 
             case "--state-dir":
-                stateDirectoryPath = try requireValue(for: arg)
+                stateDirectoryPath = try Self.validateAbsolutePathFlag(try requireValue(for: arg), flag: arg)
 
             case "--logs-dir":
-                logsDirectoryPath = try requireValue(for: arg)
+                logsDirectoryPath = try Self.validateAbsolutePathFlag(try requireValue(for: arg), flag: arg)
 
             case "--auto-stop-seconds":
                 let value = try requireValue(for: arg)
@@ -1741,7 +1823,7 @@ public struct HelperConfiguration: Equatable, Sendable {
                 helperVersion = try requireValue(for: arg)
 
             case "--allowed-client-prefix":
-                let value = try requireValue(for: arg)
+                let value = try Self.validateAbsolutePathFlag(try requireValue(for: arg), flag: arg)
                 allowedClientPrefixes.append(value)
 
             case "--version", "-v":
@@ -1778,6 +1860,39 @@ public struct HelperConfiguration: Equatable, Sendable {
             printVersionAndExit: printVersionAndExit,
             printHelpAndExit: printHelpAndExit
         )
+    }
+
+    private static func validateAbsolutePathFlag(_ value: String, flag: String) throws -> String {
+        guard !value.isEmpty, !value.utf8.contains(0) else {
+            throw HelperCLIError.invalidValue(
+                flag: flag,
+                value: value,
+                reason: "Path must be non-empty without NUL bytes."
+            )
+        }
+        guard value.hasPrefix("/") else {
+            throw HelperCLIError.invalidValue(
+                flag: flag,
+                value: value,
+                reason: "Path must be absolute."
+            )
+        }
+        let components = value.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty else {
+            throw HelperCLIError.invalidValue(
+                flag: flag,
+                value: value,
+                reason: "Path must not be root '/'."
+            )
+        }
+        guard !components.contains("."), !components.contains("..") else {
+            throw HelperCLIError.invalidValue(
+                flag: flag,
+                value: value,
+                reason: "Path must not contain '.' or '..' traversal components."
+            )
+        }
+        return value
     }
 
     public static func readConsoleOwnerUID() -> uid_t? {

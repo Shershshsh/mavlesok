@@ -166,7 +166,7 @@ public struct RussiaPackManager: Sendable {
 
     /// Ensures `inside.json` and `outside.json` exist and are valid in `dataDir`, regenerating missing/corrupt files from embedded `.lst` assets.
     public func ensureBase(in dataDir: URL) throws {
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try AtomicFileWriter.createDirectoryIfNeeded(dataDir, permissions: 0o755)
         try ensureSingleBase(resourceName: "inside_base", fileName: Self.insideFileName, in: dataDir)
         try ensureSingleBase(resourceName: "outside_base", fileName: Self.outsideFileName, in: dataDir)
     }
@@ -196,7 +196,7 @@ public struct RussiaPackManager: Sendable {
         let insideData = try encodeRuleSetJSON(domains: mergedInside)
         let outsideData = try encodeRuleSetJSON(domains: mergedOutside)
 
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try AtomicFileWriter.createDirectoryIfNeeded(dataDir, permissions: 0o755)
         try AtomicFileWriter.writeAtomically(insideData, to: dataDir.appendingPathComponent(Self.insideFileName))
         try AtomicFileWriter.writeAtomically(outsideData, to: dataDir.appendingPathComponent(Self.outsideFileName))
     }
@@ -359,11 +359,11 @@ public struct RussiaPackManager: Sendable {
             }
         }
 
-        // 6. Only invoke SwiftPM's Bundle.module accessor when the bundle actually exists at Bundle.main root,
-        // so packaged .app bundles and /Library/PrivilegedHelperTools binaries NEVER hit Bundle.module's fatalError.
+        // 6. Probe Bundle(path: mainRootBundlePath) directly without invoking SwiftPM's Bundle.module
+        // (whose generated accessor calls fatalError if the bundle is missing or invalid).
         let mainRootBundlePath = mainBundleURL.appendingPathComponent(resourceBundleName, isDirectory: true).path
-        if FileManager.default.fileExists(atPath: mainRootBundlePath),
-           let moduleURL = Bundle.module.url(forResource: resourceName, withExtension: ext),
+        if let rootBundle = Bundle(path: mainRootBundlePath),
+           let moduleURL = rootBundle.url(forResource: resourceName, withExtension: ext),
            isRegularFile(moduleURL)
         {
             return moduleURL

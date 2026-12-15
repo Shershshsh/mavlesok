@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MavlessokCore
 import os
@@ -658,5 +659,127 @@ struct RussiaPackAndRuleSetTests {
 
         #expect(URLSessionRemoteFetcher.defaultTimeoutSeconds == 10)
         #expect(URLSessionRemoteFetcher.defaultMaxBytes == 32 * 1024 * 1024)
+    }
+
+    @Test("ProcessCommandRunner handles 50 fast-exit probes, launch failures, timeouts, and cancellation without waitUntilExit")
+    func test_process_command_runner_stress_timeout_and_cancellation() async throws {
+        // 1. 50 sequential + 50 concurrent fast-exit invocations never hang.
+        for index in 0..<50 {
+            let result = try await ProcessCommandRunner.run(
+                "/bin/echo",
+                arguments: ["seq-\(index)"],
+                timeout: .seconds(5)
+            )
+            #expect(result.exitCode == 0)
+            #expect(result.stdout == "seq-\(index)\n")
+        }
+
+        let concurrentOutputs = try await withThrowingTaskGroup(of: ProcessCommandOutput.self) { group in
+            for index in 0..<50 {
+                group.addTask {
+                    try await ProcessCommandRunner.run(
+                        "/bin/sh",
+                        arguments: ["-c", "printf 'out-%d' \(index); printf 'err-%d' \(index) >&2"],
+                        timeout: .seconds(5)
+                    )
+                }
+            }
+            var collected: [ProcessCommandOutput] = []
+            for try await output in group {
+                collected.append(output)
+            }
+            return collected
+        }
+        #expect(concurrentOutputs.count == 50)
+        #expect(concurrentOutputs.allSatisfy { $0.exitCode == 0 })
+
+        // 2. Missing executable throws launchFailed cleanly.
+        await #expect(throws: ProcessCommandError.self) {
+            _ = try await ProcessCommandRunner.run("/nonexistent/mavlessok-missing-bin", arguments: [], timeout: .seconds(2))
+        }
+
+        // 3. Relative path throws invalidExecutablePath cleanly.
+        await #expect(throws: ProcessCommandError.invalidExecutablePath("relative/bin")) {
+            _ = try await ProcessCommandRunner.run("relative/bin", arguments: [], timeout: .seconds(2))
+        }
+
+        // 4. Timeout terminates stalled subprocess.
+        await #expect(throws: ProcessCommandError.timedOut(executable: "/bin/sleep", arguments: ["10"])) {
+            _ = try await ProcessCommandRunner.run("/bin/sleep", arguments: ["10"], timeout: .milliseconds(120))
+        }
+
+        // 5. Task cancellation terminates in-flight subprocess.
+        let cancelTask = Task {
+            try await ProcessCommandRunner.run("/bin/sleep", arguments: ["10"], timeout: .seconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        cancelTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelTask.value
+        }
+    }
+
+    @Test("RuleSetManager decompile enforces timeout and task cancellation and AtomicFileWriter sets exact permissions")
+    func test_rule_set_decompile_timeout_cancellation_and_atomic_writer_permissions() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let stalledSingBox = tempDir.appendingPathComponent("stalled-sing-box")
+        try Data("#!/bin/sh\nsleep 10\n".utf8).write(to: stalledSingBox)
+        #expect(Darwin.chmod(stalledSingBox.path, 0o755) == 0)
+
+        let fetcher = MockDataFetcher { _ in Data([0x01, 0x02, 0x03]) }
+        let manager = RuleSetManager(decompileTimeout: .milliseconds(120))
+        let dataDir = tempDir.appendingPathComponent("data", isDirectory: true)
+
+        let timeoutResults = await manager.downloadAndVerify(
+            tags: ["geosite-netflix"],
+            dataDir: dataDir,
+            singBoxPath: stalledSingBox.path,
+            fetcher: fetcher
+        )
+        switch timeoutResults["geosite-netflix"] {
+        case .failure(let error as RuleSetError):
+            guard case .verificationFailed(let tag, let exitCode, _) = error else {
+                Issue.record("Expected verificationFailed on timeout, got \(error)")
+                return
+            }
+            #expect(tag == "geosite-netflix")
+            #expect(exitCode == -1)
+        default:
+            Issue.record("Expected verificationFailed result on decompile timeout")
+        }
+
+        let longManager = RuleSetManager(decompileTimeout: .seconds(10))
+        let cancelTask = Task {
+            await longManager.downloadAndVerify(
+                tags: ["geosite-netflix"],
+                dataDir: dataDir,
+                singBoxPath: stalledSingBox.path,
+                fetcher: fetcher
+            )
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        cancelTask.cancel()
+        let cancelResults = await cancelTask.value
+        switch cancelResults["geosite-netflix"] {
+        case .failure(let error):
+            #expect(error is CancellationError)
+        default:
+            Issue.record("Expected CancellationError when downloadAndVerify task is cancelled")
+        }
+
+        // AtomicFileWriter sets exact file permissions (0o600 / 0o644) and 0o755 directories.
+        let nestedDir = tempDir.appendingPathComponent("nested/perms", isDirectory: true)
+        let privateFile = nestedDir.appendingPathComponent("secret.json", isDirectory: false)
+        try AtomicFileWriter.writeAtomically(Data("{}".utf8), to: privateFile, permissions: 0o600)
+
+        var dirStat = stat()
+        #expect(Darwin.lstat(nestedDir.path, &dirStat) == 0)
+        #expect((dirStat.st_mode & 0o777) == 0o755)
+
+        var fileStat = stat()
+        #expect(Darwin.lstat(privateFile.path, &fileStat) == 0)
+        #expect((fileStat.st_mode & 0o777) == 0o600)
     }
 }

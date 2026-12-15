@@ -460,6 +460,59 @@ struct AppLifecycleTests {
         #expect(helper.disconnectCount >= 1)
     }
 
+    @Test("AppLifecycleDelegate deallocates cleanly while status-bar observation task is suspended")
+    @MainActor
+    func statusBarObservationDoesNotRetainDelegateAcrossAwait() async throws {
+        let tempRoot = try makeTempDirectory(prefix: "mavlessok-delegate-deinit")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let helper = LifecycleMockHelperController()
+        let viewModel = makeTestAppViewModel(tempRoot: tempRoot, helper: helper)
+
+        weak var weakDelegate: AppLifecycleDelegate?
+        do {
+            let delegate = AppLifecycleDelegate(
+                appViewModel: viewModel,
+                installsStatusItem: false,
+                autoStartsViewModel: false
+            )
+            weakDelegate = delegate
+            delegate.startStatusBarObservation()
+            await Task.yield()
+
+            // Trigger an observation cycle and re-suspension while delegate is still alive.
+            viewModel.applySessionStatus(
+                SessionStatus(sessionID: 7, revision: 1, phase: .ready, stage: .verifiedDNS),
+                allowBaselineReset: true
+            )
+            await Task.yield()
+            #expect(weakDelegate != nil)
+        }
+
+        // Delegate must deallocate cleanly once the strong reference leaves scope without applicationWillTerminate.
+        try await waitUntil(timeout: .seconds(2)) {
+            weakDelegate == nil
+        }
+        #expect(weakDelegate == nil)
+    }
+
+    @Test("RussiaPackManager handles invalid/empty root .bundle directory cleanly without fatalError")
+    func russiaPackEmptyRootBundleDirectoryDoesNotCrash() throws {
+        let tempRoot = try makeTempDirectory(prefix: "mavlessok-rp-corrupt-bundle")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let appURL = tempRoot.appendingPathComponent("Broken.app", isDirectory: true)
+        let brokenSubBundle = appURL.appendingPathComponent("mavlessok_MavlessokCore.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: brokenSubBundle, withIntermediateDirectories: true)
+
+        let dataDir = tempRoot.appendingPathComponent("data", isDirectory: true)
+        let manager = RussiaPackManager(bundleURL: appURL, useDefaultSearchLocations: false)
+
+        #expect(throws: RussiaPackError.missingEmbeddedResource("inside_base.lst")) {
+            try manager.ensureBase(in: dataDir)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory(prefix: String) throws -> URL {

@@ -76,7 +76,11 @@ public enum DomainNormalizer: Sendable {
         guard value.contains(".") else {
             throw RoutingRuleError.domainMissingDot(value)
         }
-        guard value.unicodeScalars.allSatisfy(isValidDomainScalar) else {
+        guard value.unicodeScalars.allSatisfy(isValidDomainScalar),
+              !value.allSatisfy({ $0 == "." }),
+              !value.contains(".."),
+              !value.hasSuffix(".")
+        else {
             throw RoutingRuleError.invalidDomainCharacters(value)
         }
 
@@ -486,7 +490,7 @@ public final class RoutingRulesStore: Sendable {
     public func save(_ rules: RoutingRules, to fileURL: URL) throws {
         let validated = try rules.validated()
         let directoryURL = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        try AtomicFileWriter.createDirectoryIfNeeded(directoryURL, permissions: 0o755)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

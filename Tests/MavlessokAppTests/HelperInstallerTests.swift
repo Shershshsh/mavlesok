@@ -224,6 +224,10 @@ struct HelperInstallerTests {
         #expect(script.contains("/bin/chmod 700 '/Library/Application Support/com.mavlessok.helper'"))
         #expect(script.contains("/bin/chmod 755"))
         #expect(script.contains("/bin/chmod 644"))
+        // Preserve sticky bit (1755) on /Library/PrivilegedHelperTools instead of stripping to 755.
+        #expect(!script.contains("/bin/chmod 755 '/Library/PrivilegedHelperTools'\n"))
+        #expect(!script.contains("/bin/chmod 755 '/Library/PrivilegedHelperTools' "))
+        #expect(script.contains("/bin/chmod 1755 '/Library/PrivilegedHelperTools'"))
 
         // Verify strict ordering: bootout -> rm socket -> mkdir -> copy/stage plist -> chown -> chmod -> bootstrap system.
         let bootoutRange = try #require(script.range(of: "/bin/launchctl bootout 'system/com.mavlessok.helper'"))
@@ -467,6 +471,8 @@ struct HelperInstallerTests {
             "//",
             "/.",
             "/..",
+            "/com.mavlessok.helper",
+            "/com.mavlessok.helper/",
             "/Library/..",
             "/tmp/../etc",
             "/tmp/./foo",
@@ -518,7 +524,9 @@ struct HelperInstallerTests {
             ("stateDirectory", "/tmp/../etc", HelperInstallPaths(stateDirectory: "/tmp/../etc")),
             ("logsDirectory", "/tmp/./logs", HelperInstallPaths(logsDirectory: "/tmp/./logs")),
             ("socketDirectory", "/.", HelperInstallPaths(socketDirectory: "/.")),
+            ("socketPath", "/h.sock", HelperInstallPaths(socketPath: "/h.sock")),
             ("socketPath", "/var//run/helper.sock", HelperInstallPaths(socketPath: "/var//run/helper.sock")),
+            ("launchDaemonPlistPath", "/com.mavlessok.helper.plist", HelperInstallPaths(launchDaemonPlistPath: "/com.mavlessok.helper.plist")),
             ("launchDaemonPlistPath", "/Library/LaunchDaemons/..\n", HelperInstallPaths(launchDaemonPlistPath: "/Library/LaunchDaemons/..\n"))
         ]
         for variant in otherFieldVariants {
@@ -644,6 +652,12 @@ struct HelperInstallerTests {
         // Make helper executable -> true
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
         #expect(HelperInstaller.isInstalled(at: paths))
+
+        // Directory at helperBinaryPath with 0o755 must return false (not a regular file).
+        try FileManager.default.removeItem(at: helperURL)
+        try FileManager.default.createDirectory(at: helperURL, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
+        #expect(!HelperInstaller.isInstalled(at: paths))
     }
 
     @Test("Sandboxed /bin/sh execution of generated install and uninstall scripts stages files, permissions, and valid XML plist")

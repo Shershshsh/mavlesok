@@ -37,7 +37,7 @@ public enum PathSecurityError: Error, LocalizedError, Equatable, Sendable {
         case .unexpectedOwner(let path, let actualUID, let expectedUID):
             return "Path '\(path)' is owned by UID \(actualUID), expected UID \(expectedUID)."
         case .insecurePermissions(let path, let mode):
-            return "Path '\(path)' has unsafe world-writable permissions (\(String(mode, radix: 8)))."
+            return "Path '\(path)' has unsafe group- or world-writable permissions (\(String(mode, radix: 8)))."
         case .escapedDataDirectory(let path, let root):
             return "Resolved path '\(path)' escapes validated data directory '\(root)'."
         }
@@ -74,7 +74,7 @@ public enum PathSecurity: Sendable {
                 expectedUID: expectedOwnerUID
             )
         }
-        guard (resolvedStat.st_mode & S_IWOTH) == 0 else {
+        guard (resolvedStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(path: resolvedPath, mode: resolvedStat.st_mode & 0o7777)
         }
 
@@ -123,7 +123,7 @@ public enum PathSecurity: Sendable {
                 expectedUID: expectedOwnerUID
             )
         }
-        guard (resolvedStat.st_mode & S_IWOTH) == 0 else {
+        guard (resolvedStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(path: resolvedFile, mode: resolvedStat.st_mode & 0o7777)
         }
 
@@ -237,7 +237,7 @@ public enum PathSecurity: Sendable {
                 expectedUID: expectedOwnerUID
             )
         }
-        guard (resolvedStat.st_mode & S_IWOTH) == 0 else {
+        guard (resolvedStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(path: resolvedDir, mode: resolvedStat.st_mode & 0o7777)
         }
     }

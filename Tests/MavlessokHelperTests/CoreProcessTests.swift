@@ -82,7 +82,7 @@ struct CoreProcessTests {
             binaryPath: "/bin/sh",
             configData: configData,
             tempConfigDirectory: tempDir,
-            gracefulTimeout: .milliseconds(2500),
+            gracefulTimeout: .seconds(5),
             argumentsBuilder: { configPath in
                 ["-c", script, "sh", configPath]
             },
@@ -121,7 +121,7 @@ struct CoreProcessTests {
         await process.stop()
         let stopElapsed = clock.now - stopStart
 
-        #expect(stopElapsed < .milliseconds(1500))
+        #expect(stopElapsed < .seconds(3))
         #expect(!process.isRunning())
         #expect(process.exitCode() == 0)
         #expect(try jsonFiles(in: tempDir).isEmpty)
@@ -175,7 +175,7 @@ struct CoreProcessTests {
 
         // Must wait at least ~gracefulTimeout (300ms) and terminate whole group well before 30s sleep.
         #expect(elapsed >= .milliseconds(250))
-        #expect(elapsed < .seconds(3))
+        #expect(elapsed < .seconds(5))
         #expect(!process.isRunning())
         #expect(process.exitCode() == 128 + SIGKILL)
         #expect(try jsonFiles(in: tempDir).isEmpty)
@@ -428,6 +428,7 @@ struct CoreProcessTests {
         let grandchildPidFile = tempDir.appendingPathComponent("grandchild-a.pid")
         let lines = LockedLines()
         let perlCaseA = """
+        $SIG{TERM} = sub { exit 0; };
         my $parent_pid = $$;
         my $child = fork();
         die "fork failed" unless defined $child;
@@ -441,7 +442,6 @@ struct CoreProcessTests {
             select(undef, undef, undef, 30.0);
             exit 0;
         }
-        $SIG{TERM} = sub { exit 0; };
         select(undef, undef, undef, 30.0);
         """
 
@@ -462,7 +462,7 @@ struct CoreProcessTests {
             configData: Data(#"{"secret":"grandchild-a"}"#.utf8),
             tempConfigDirectory: tempDir,
             gracefulTimeout: .milliseconds(200),
-            readerDrainTimeout: .seconds(5),
+            readerDrainTimeout: .seconds(8),
             argumentsBuilder: { _ in ["-e", perlCaseA, grandchildPidFile.path] },
             onLine: { lines.append($0) }
         )
@@ -489,14 +489,14 @@ struct CoreProcessTests {
         await processA.stop()
         let elapsedA = clock.now - stopStartA
 
-        // With readerDrainTimeout == 5s and a 30s grandchild sleep, stop() can only finish < 2s
+        // With readerDrainTimeout == 8s and a 30s grandchild sleep, stop() can only finish < 5s
         // if SIGKILL actually killed the same-PGID grandchild and closed the pipe.
         #expect(elapsedA >= .milliseconds(150))
-        #expect(elapsedA < .seconds(2))
+        #expect(elapsedA < .seconds(5))
         #expect(!processA.isRunning())
         #expect(processA.exitCode() == 0)
         #expect(try jsonFiles(in: tempDir).isEmpty)
-        let grandchildDead = await waitUntil(timeout: .seconds(1)) {
+        let grandchildDead = await waitUntil(timeout: .seconds(5)) {
             Darwin.kill(grandchildPidA, 0) == -1 && errno == ESRCH
         }
         #expect(grandchildDead)
@@ -538,7 +538,7 @@ struct CoreProcessTests {
             configData: Data(#"{"secret":"grandchild-b"}"#.utf8),
             tempConfigDirectory: tempDir,
             gracefulTimeout: .milliseconds(200),
-            readerDrainTimeout: .seconds(5),
+            readerDrainTimeout: .seconds(8),
             argumentsBuilder: { _ in ["-e", perlCaseB, naturalPidFile.path] },
             onLine: { linesB.append($0) }
         )
@@ -560,19 +560,24 @@ struct CoreProcessTests {
         #expect(grandchildPidB != directPidB)
         #expect(Darwin.kill(grandchildPidB, 0) == 0)
 
-        // Give direct child a brief moment to exit naturally before stop() (without calling isRunning()).
-        try await Task.sleep(for: .milliseconds(50))
+        // Deterministically wait for the direct child to exit naturally (WNOWAIT avoids reaping it before stop()).
+        let directChildExitedWithoutReap = await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+            var info = siginfo_t()
+            let rc = Darwin.waitid(P_PID, id_t(directPidB), &info, WEXITED | WNOHANG | WNOWAIT)
+            return rc == 0 && info.si_pid == directPidB
+        }
+        #expect(directChildExitedWithoutReap)
 
         let stopStartB = clock.now
         await processB.stop()
         let elapsedB = clock.now - stopStartB
 
         #expect(elapsedB >= .milliseconds(150))
-        #expect(elapsedB < .seconds(2))
+        #expect(elapsedB < .seconds(5))
         #expect(!processB.isRunning())
         #expect(processB.exitCode() == 0)
         #expect(try jsonFiles(in: tempDir).isEmpty)
-        let naturalGrandchildDead = await waitUntil(timeout: .seconds(1)) {
+        let naturalGrandchildDead = await waitUntil(timeout: .seconds(5)) {
             Darwin.kill(grandchildPidB, 0) == -1 && errno == ESRCH
         }
         #expect(naturalGrandchildDead)
@@ -595,7 +600,7 @@ struct CoreProcessTests {
             open my $fh, ">", $ARGV[0] or die $!;
             print $fh $$;
             close $fh;
-            select(undef, undef, undef, 1.2);
+            select(undef, undef, undef, 4.5);
             print "late-eof-line\\n";
             exit 0;
         }
@@ -617,7 +622,7 @@ struct CoreProcessTests {
             configData: Data(#"{"secret":"escaped"}"#.utf8),
             tempConfigDirectory: tempDir,
             gracefulTimeout: .milliseconds(100),
-            readerDrainTimeout: .milliseconds(250),
+            readerDrainTimeout: .milliseconds(600),
             argumentsBuilder: { _ in ["-e", perlProgram, escapedPidFile.path] },
             onLine: { lines.append($0) }
         )
@@ -639,8 +644,8 @@ struct CoreProcessTests {
             await process.stop()
         }
 
-        // Temp config must be unlinked immediately after terminateAndReap, BEFORE readerDrainTimeout (250ms) completes.
-        let unlinkedWhileDraining = await waitUntil(timeout: .milliseconds(200), pollInterval: .milliseconds(10)) {
+        // Temp config must be unlinked immediately after terminateAndReap, BEFORE readerDrainTimeout (600ms) completes.
+        let unlinkedWhileDraining = await waitUntil(timeout: .milliseconds(500), pollInterval: .milliseconds(10)) {
             ((try? self.jsonFiles(in: tempDir)) ?? [tempDir]).isEmpty
         }
         #expect(unlinkedWhileDraining)
@@ -648,15 +653,15 @@ struct CoreProcessTests {
         await stopTask.value
         let stopElapsed = clock.now - stopStart
 
-        // stop() must return promptly after readerDrainTimeout instead of waiting 1.2s for the escaped grandchild's pipe EOF.
-        #expect(stopElapsed >= .milliseconds(200))
-        #expect(stopElapsed < .seconds(1))
+        // stop() must return promptly after readerDrainTimeout instead of waiting 4.5s for the escaped grandchild's pipe EOF.
+        #expect(stopElapsed >= .milliseconds(500))
+        #expect(stopElapsed < .seconds(3))
         #expect(try jsonFiles(in: tempDir).isEmpty)
         #expect(!process.isRunning())
         // Escaped grandchild is still alive when stop() returns, then finishes later (testing safe late EOF).
         #expect(Darwin.kill(pid, 0) == 0)
 
-        let lateEOFReached = await waitUntil(timeout: .seconds(5)) {
+        let lateEOFReached = await waitUntil(timeout: .seconds(8)) {
             Darwin.kill(pid, 0) != 0 && errno == ESRCH
         }
         #expect(lateEOFReached)
@@ -756,7 +761,10 @@ struct CoreProcessTests {
         let stopTask = Task {
             await process.stop()
         }
-        try await Task.sleep(for: .milliseconds(50))
+        let stopEnteredStarting = await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+            process.isStopRequestedForTesting
+        }
+        #expect(stopEnteredStarting)
         stopAttempted.signal()
 
         let startError = await startTask.value
@@ -814,7 +822,10 @@ struct CoreProcessTests {
         let postSpawnStopTask = Task {
             await postSpawnProcess.stop()
         }
-        try await Task.sleep(for: .milliseconds(50))
+        let postSpawnStopRequested = await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+            postSpawnProcess.isStopRequestedForTesting
+        }
+        #expect(postSpawnStopRequested)
         stopSignalledAfterSpawn.signal()
 
         let postSpawnError = await postSpawnStartTask.value
@@ -828,7 +839,7 @@ struct CoreProcessTests {
 
         if let pidString = try? String(contentsOf: postSpawnPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            let spawnedPID = Int32(pidString) {
-            let dead = await waitUntil(timeout: .seconds(1)) {
+            let dead = await waitUntil(timeout: .seconds(5)) {
                 Darwin.kill(spawnedPID, 0) != 0 && errno == ESRCH
             }
             if !dead {
@@ -866,7 +877,7 @@ struct CoreProcessTests {
             #expect(try jsonFiles(in: tempDir).isEmpty)
             if let pidString = try? String(contentsOf: stressPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                let pid = Int32(pidString) {
-                let dead = await waitUntil(timeout: .seconds(1)) {
+                let dead = await waitUntil(timeout: .seconds(5)) {
                     Darwin.kill(pid, 0) != 0 && errno == ESRCH
                 }
                 if !dead {

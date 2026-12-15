@@ -270,6 +270,11 @@ struct SystemNetworkParsersTests {
         """
         #expect(SystemNetworkParsers.parseBSDPingMillis(timeoutPing) == nil)
         #expect(SystemNetworkParsers.parseBSDPingMillis("") == nil)
+
+        // Exact Double(Int.max) == 2^63 boundary and giant numbers must return nil instead of trapping.
+        #expect(SystemNetworkParsers.parseBSDPingMillis("time=9223372036854775808 ms") == nil)
+        #expect(SystemNetworkParsers.parseBSDPingMillis("time=9223372036854775807.5 ms") == nil)
+        #expect(SystemNetworkParsers.parseBSDPingMillis("time=999999999999999999999999 ms") == nil)
     }
 
     @Test("parses only valid external IPv4 and IPv6 addresses rejecting HTML and garbage")

@@ -37,7 +37,20 @@ struct RoutingRulesTests {
             }
         }
 
-        let invalidCharCases = ["you tube.com", "пример.рф", "exa$mple.com", "foo@bar.com", "a,b.com"]
+        let invalidCharCases = [
+            "you tube.com",
+            "пример.рф",
+            "exa$mple.com",
+            "foo@bar.com",
+            "a,b.com",
+            ".",
+            "..",
+            "...",
+            "https://.",
+            "domain:..",
+            "foo..bar.com",
+            "example.com."
+        ]
         for sample in invalidCharCases {
             #expect(throws: RoutingRuleError.self) {
                 _ = try DomainNormalizer.normalize(sample)

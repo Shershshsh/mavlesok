@@ -382,13 +382,17 @@ public final class MonitorViewModel {
         do {
             let snapshots = try await helperClient.fetchConnections()
             guard !Task.isCancelled else { return }
-            isHelperReachable = true
-            applyConnections(snapshots, sessionID: currentSessionID, regularProcessIDs: nil)
+            if !hasObservedSessionStatus || isSessionActive {
+                isHelperReachable = true
+                applyConnections(snapshots, sessionID: currentSessionID, regularProcessIDs: nil)
+            }
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            isHelperReachable = false
+            if !hasObservedSessionStatus || isSessionActive {
+                isHelperReachable = false
+            }
         }
     }
 

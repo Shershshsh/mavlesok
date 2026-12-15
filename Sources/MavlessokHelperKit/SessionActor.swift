@@ -280,7 +280,7 @@ public actor SessionActor {
     private var status: SessionStatus = .initial
     private var sessionCounter: UInt64 = 0
     private var hasUnresolvedTeardownFailure = false
-    private var hasPendingStartupDNSRestoreFailure = false
+    private var hasPendingDNSRestoreFailure = false
     private var unresolvedTeardownTunName: String?
 
     // Active operational session state
@@ -500,7 +500,7 @@ public actor SessionActor {
     private func performRecordStartupDNSRestoreFailure(_ detail: String) {
         guard !isShutDown else { return }
         hasUnresolvedTeardownFailure = true
-        hasPendingStartupDNSRestoreFailure = true
+        hasPendingDNSRestoreFailure = true
         diagnosticBuffer.record(
             sessionID: 0,
             kind: "dns_restore",
@@ -889,8 +889,10 @@ public actor SessionActor {
         do {
             try await network.restoreDNSFromJournal()
             appliedDNS = false
-            hasPendingStartupDNSRestoreFailure = false
+            hasPendingDNSRestoreFailure = false
         } catch {
+            hasPendingDNSRestoreFailure = true
+            hasUnresolvedTeardownFailure = true
             let detail = error.localizedDescription
             await logger.log(level: .error, message: "[session=\(sessionID)] pre-launch DNS restore failed: \(detail)")
             publishStatus(sessionID: sessionID, phase: .failed, stage: .dnsRestore, detail: detail)
@@ -1269,9 +1271,10 @@ public actor SessionActor {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
-                hasPendingStartupDNSRestoreFailure = false
+                hasPendingDNSRestoreFailure = false
             } catch {
                 appliedDNS = true
+                hasPendingDNSRestoreFailure = true
                 let message = "Rollback DNS restore failed after aborted launch: \(error.localizedDescription)"
                 await logger.log(level: .error, message: message)
                 errors.append(message)
@@ -1348,8 +1351,9 @@ public actor SessionActor {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
-                hasPendingStartupDNSRestoreFailure = false
+                hasPendingDNSRestoreFailure = false
             } catch {
+                hasPendingDNSRestoreFailure = true
                 errors.append("DNS restore failed: \(error.localizedDescription)")
             }
         }
@@ -1391,12 +1395,13 @@ public actor SessionActor {
     private func recoverLeftoverTeardownState() async -> String? {
         var errors: [String] = []
 
-        if appliedDNS || hasPendingStartupDNSRestoreFailure {
+        if appliedDNS || hasPendingDNSRestoreFailure {
             do {
                 try await network.restoreDNSFromJournal()
                 appliedDNS = false
-                hasPendingStartupDNSRestoreFailure = false
+                hasPendingDNSRestoreFailure = false
             } catch {
+                hasPendingDNSRestoreFailure = true
                 errors.append("DNS restore failed: \(error.localizedDescription)")
             }
         }
@@ -1473,7 +1478,8 @@ public actor SessionActor {
         if let autoStopSeconds = configuration.autoStopSeconds, autoStopSeconds > 0, autoStopSeconds.isFinite {
             autoStopGeneration &+= 1
             let targetAutoGen = autoStopGeneration
-            let sleepDuration = Duration.nanoseconds(Int64(max(1.0, autoStopSeconds * 1_000_000_000.0)))
+            let clampedSeconds = min(max(1e-6, autoStopSeconds), 86_400.0 * 365.0)
+            let sleepDuration = Duration.seconds(clampedSeconds)
             autoStopTask = Task { [weak self] in
                 try? await Task.sleep(for: sleepDuration)
                 guard !Task.isCancelled, let self else { return }
@@ -1966,7 +1972,7 @@ public actor SessionActor {
         guard Darwin.fstat(userDirFD, &userDirStat) == 0 else {
             throw PathSecurityError.unresolvablePath(path: userDataDir.path, errno: errno)
         }
-        guard (userDirStat.st_mode & S_IWOTH) == 0 else {
+        guard (userDirStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(
                 path: userDataDir.path,
                 mode: userDirStat.st_mode & 0o7777
@@ -2030,7 +2036,7 @@ public actor SessionActor {
                 expectedUID: expectedOwnerUID
             )
         }
-        guard (userGeoStat.st_mode & S_IWOTH) == 0 else {
+        guard (userGeoStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(
                 path: userGeoDir.path,
                 mode: userGeoStat.st_mode & 0o7777
@@ -2078,7 +2084,7 @@ public actor SessionActor {
         destinationURL: URL,
         validateCandidate: ((URL) -> Bool)?
     ) throws -> StageEntryOutcome {
-        let srcFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let srcFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if srcFD < 0 {
             let code = errno
             if code == ENOENT {
@@ -2105,7 +2111,7 @@ public actor SessionActor {
                 expectedUID: expectedOwnerUID
             )
         }
-        guard (srcStat.st_mode & S_IWOTH) == 0 else {
+        guard (srcStat.st_mode & (S_IWOTH | S_IWGRP)) == 0 else {
             throw PathSecurityError.insecurePermissions(
                 path: srcPath,
                 mode: srcStat.st_mode & 0o7777
@@ -2130,11 +2136,7 @@ public actor SessionActor {
         }
 
         let destinationDir = destinationURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: destinationDir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o755]
-        )
+        try AtomicFileWriter.createDirectoryIfNeeded(destinationDir, permissions: 0o755)
 
         let tempURL = destinationDir.appendingPathComponent(
             ".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)",

@@ -150,6 +150,7 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
 
     private struct State: Sendable {
         var isRunning = false
+        var activeMonitorID: UUID?
         var monitor: (any PathMonitoring)?
         var wakeObserver: ObserverRegistration?
         var defaultHandler: (@Sendable (NetworkChangeReason) -> Void)?
@@ -192,13 +193,14 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
 
     public func start(onChange: @escaping @Sendable (NetworkChangeReason) -> Void) {
         lifecycleLock.withLock {
+            let monitorID = UUID()
             let monitor = pathMonitorFactory()
             let token = notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                self?.handleWakeNotification()
+                self?.handleWakeNotification(from: monitorID)
             }
             let registration = ObserverRegistration(center: notificationCenter, token: token)
 
@@ -212,6 +214,7 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
                 let oldTask = state.debounceTask
 
                 state.isRunning = true
+                state.activeMonitorID = monitorID
                 state.monitor = monitor
                 state.wakeObserver = registration
                 state.activeHandler = onChange
@@ -229,7 +232,7 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
             previous.wakeObserver?.invalidate()
 
             monitor.start(queue: monitorQueue) { [weak self] snapshot in
-                self?.handlePathSnapshot(snapshot)
+                self?.handlePathSnapshot(snapshot, from: monitorID)
             }
         }
     }
@@ -242,6 +245,7 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
                 debounceTask: Task<Void, Never>?
             ) in
                 state.isRunning = false
+                state.activeMonitorID = nil
                 state.baselineRecorded = false
                 state.lastSnapshot = nil
                 state.pendingReason = nil
@@ -265,9 +269,9 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
 
     // MARK: - Event Handling
 
-    private func handlePathSnapshot(_ snapshot: NetworkPathSnapshot) {
+    private func handlePathSnapshot(_ snapshot: NetworkPathSnapshot, from monitorID: UUID) {
         stateLock.withLock { state in
-            guard state.isRunning else { return }
+            guard state.isRunning, state.activeMonitorID == monitorID else { return }
 
             if !state.baselineRecorded {
                 state.baselineRecorded = true
@@ -284,9 +288,9 @@ public final class NetworkEventMonitor: NetworkEventMonitoring, @unchecked Senda
         }
     }
 
-    private func handleWakeNotification() {
+    private func handleWakeNotification(from monitorID: UUID) {
         stateLock.withLock { state in
-            guard state.isRunning else { return }
+            guard state.isRunning, state.activeMonitorID == monitorID else { return }
             scheduleDebouncedLocked(.wake, state: &state)
         }
     }

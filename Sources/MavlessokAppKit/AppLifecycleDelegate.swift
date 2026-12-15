@@ -577,20 +577,16 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
         syncStatusBarUI()
     }
 
-    private func startStatusBarObservation() {
+    internal func startStatusBarObservation() {
         stopStatusBarObservation()
         let task = Task<Void, Never> { @MainActor [weak self] in
-            while !Task.isCancelled, let self {
+            while !Task.isCancelled {
                 let waiter = ObservationWaiter()
-                withObservationTracking {
-                    self.syncStatusBarUI()
-                } onChange: {
-                    waiter.signal()
-                }
-
-                if Task.isCancelled {
-                    break
-                }
+                let shouldWait: Bool = {
+                    guard let self else { return false }
+                    return self.registerStatusBarObservationStep(waiter: waiter)
+                }()
+                guard shouldWait else { break }
 
                 await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
@@ -604,6 +600,16 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
             }
         }
         observationTaskLock.withLock { $0 = task }
+    }
+
+    @MainActor
+    private func registerStatusBarObservationStep(waiter: ObservationWaiter) -> Bool {
+        withObservationTracking {
+            syncStatusBarUI()
+        } onChange: {
+            waiter.signal()
+        }
+        return !Task.isCancelled
     }
 
     private func stopStatusBarObservation() {

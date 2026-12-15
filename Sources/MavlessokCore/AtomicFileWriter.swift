@@ -1,19 +1,57 @@
 import Darwin
 import Foundation
 
-/// Shared atomic file writer using same-directory temp files, `fsync`, `F_FULLFSYNC`, and POSIX `rename`.
-internal enum AtomicFileWriter: Sendable {
+/// Shared atomic file writer using same-directory temp files, `fsync`, `F_FULLFSYNC`, exact `fchmod` permissions, and POSIX `rename`.
+public enum AtomicFileWriter: Sendable {
+    /// Creates `directoryURL` and any missing parent directories with explicit `permissions` (immune to process `umask`).
+    public static func createDirectoryIfNeeded(_ directoryURL: URL, permissions: mode_t = 0o755) throws {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: directoryURL.path, isDirectory: &isDir) {
+            if isDir.boolValue {
+                return
+            }
+            throw POSIXError(.ENOTDIR)
+        }
+        var linkStat = stat()
+        if Darwin.lstat(directoryURL.path, &linkStat) == 0 {
+            // Dangling symlink or non-directory entry at directoryURL.
+            throw POSIXError(.EEXIST)
+        }
+
+        let parent = directoryURL.deletingLastPathComponent()
+        if parent.path != directoryURL.path && !parent.path.isEmpty {
+            try createDirectoryIfNeeded(parent, permissions: permissions)
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: Int(permissions)]
+            )
+            _ = Darwin.chmod(directoryURL.path, permissions)
+        } catch {
+            var retryIsDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: directoryURL.path, isDirectory: &retryIsDir),
+               retryIsDir.boolValue
+            {
+                return
+            }
+            throw error
+        }
+    }
+
     /// Writes `data` to a uniquely named temp file in the same directory as `destinationURL`, flushes it to disk, and returns its URL.
-    static func writeTempFile(
+    public static func writeTempFile(
         data: Data,
         nextTo destinationURL: URL,
         permissions: mode_t = 0o644
     ) throws -> URL {
         let directoryURL = destinationURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        try createDirectoryIfNeeded(directoryURL, permissions: 0o755)
 
         let tempURL = directoryURL.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, permissions)
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, permissions)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
@@ -29,6 +67,10 @@ internal enum AtomicFileWriter: Sendable {
             }
         }
 
+        if Darwin.fchmod(fd, permissions) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
         try data.withUnsafeBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress else { return }
             var totalWritten = 0
@@ -38,6 +80,9 @@ internal enum AtomicFileWriter: Sendable {
                 if written < 0 {
                     if errno == EINTR { continue }
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if written == 0 {
+                    throw POSIXError(.EIO)
                 }
                 totalWritten += written
             }
@@ -59,7 +104,7 @@ internal enum AtomicFileWriter: Sendable {
     }
 
     /// Runs optional pre-rename work (such as backup creation) and atomically renames `tempURL` onto `destinationURL`.
-    static func commitTempFile(
+    public static func commitTempFile(
         _ tempURL: URL,
         to destinationURL: URL,
         beforeRename: (() throws -> Void)? = nil
@@ -71,7 +116,7 @@ internal enum AtomicFileWriter: Sendable {
     }
 
     /// Writes `data` atomically to `destinationURL` with `fsync`, `F_FULLFSYNC`, optional `beforeRename` hook, and `rename`.
-    static func writeAtomically(
+    public static func writeAtomically(
         _ data: Data,
         to destinationURL: URL,
         permissions: mode_t = 0o644,

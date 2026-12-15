@@ -1615,6 +1615,118 @@ struct ViewModelsTests {
         #expect(monitor.bannerMessage == "Монитор ждёт активную сессию.")
     }
 
+    @Test("MonitorViewModel.pollOnce does not clobber isHelperReachable after disconnected arrives mid-poll")
+    func monitorPollOnceDisconnectRaceDoesNotClobberReachable() async throws {
+        let gate = AsyncGate()
+        let pollStarted = AsyncGate()
+        let helper = RaceMockHelperController(onFetchConnections: {
+            pollStarted.open()
+            await gate.wait()
+            throw MockViewModelError.helperUnavailable
+        })
+
+        let monitor = MonitorViewModel(helperClient: helper)
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 1, phase: .ready, stage: .verifiedDNS))
+
+        let pollTask = Task { @MainActor in
+            await monitor.pollOnce()
+        }
+        await pollStarted.wait()
+
+        // Session disconnects while fetchConnections() is suspended in flight.
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .disconnected, stage: .idle))
+        #expect(monitor.isHelperReachable)
+        #expect(!monitor.isSessionActive)
+
+        gate.open()
+        await pollTask.value
+
+        #expect(monitor.isHelperReachable)
+        #expect(!monitor.isSessionActive)
+    }
+
+    @Test("AppViewModel gates Xray sessionMessage pendingRules and drops superseded ruleSetSync refresh results")
+    func appViewModelXraySessionMessageAndSupersededRuleSetRefreshGuards() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Xray active profile ignores .sessionMessage containing "ожидают списки".
+        let xrayURL = "vless://11111111-1111-1111-1111-111111111111@xray.example.com:443?security=reality&pbk=testpublickey&sni=example.com#Xray"
+        let xrayHelper = MockHelperController()
+        let xrayVM = makeAppViewModel(root: root.appendingPathComponent("xray-msg"), helper: xrayHelper)
+        _ = try xrayVM.addProfile(name: "Xray", url: xrayURL)
+        await xrayVM.start()
+        defer { xrayVM.stop(); xrayHelper.finishStreams() }
+
+        xrayHelper.emitPush(.sessionMessage("Новые правила ожидают списки: geosite-netflix"))
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!xrayVM.hasPendingRules)
+        #expect(xrayVM.logs.contains { $0.message.contains("ожидают списки") })
+
+        // 2. Superseded scheduleRuleSetSync refreshSession completion must not mutate hasPendingRules or append stale success log.
+        let refreshStarted = AsyncGate()
+        let refreshRelease = AsyncGate()
+        let slowRefreshHelper = RaceMockHelperController(
+            onRefreshSession: { rules, _, current in
+                if rules.geoRules.contains("geosite:netflix") {
+                    refreshStarted.open()
+                    await refreshRelease.wait()
+                    return IPCCommandResult(ok: true, status: current, message: "Новые правила ожидают списки: geosite-netflix")
+                }
+                return IPCCommandResult(ok: true, status: current, message: nil)
+            }
+        )
+        let ruleSetSync = MockRuleSetSync(readyTags: [RuleSetManager.adsRuleSetTag])
+        ruleSetSync.setDownloadHandler { tags, dataDir, _ in
+            for tag in tags { ruleSetSync.markReady(tag) }
+            let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+            return Dictionary(uniqueKeysWithValues: tags.map { ($0, .success(geoDir.appendingPathComponent("\($0).srs"))) })
+        }
+
+        let raceVM = makeAppViewModel(
+            root: root.appendingPathComponent("superseded-sync"),
+            helper: slowRefreshHelper,
+            ruleSetSync: ruleSetSync
+        )
+        _ = try raceVM.addProfile(name: "SingBox", url: Self.sampleVLESSURL)
+        await raceVM.start()
+        defer { raceVM.stop(); slowRefreshHelper.finishStreams() }
+
+        slowRefreshHelper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Add netflix -> initial refresh finishes quickly -> background download finishes -> post-download refreshSession pauses at refreshStarted.
+        // Wait: initial handleRulesChanged calls refreshSession first, so first call pauses unless we only pause the second call!
+        let syncCallCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        slowRefreshHelper.setAsyncRefreshHandler { _, _, current in
+            let count = syncCallCount.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            if count == 1 {
+                return IPCCommandResult(ok: true, status: current, message: "Новые правила ожидают списки: geosite-netflix")
+            }
+            if count == 2 {
+                refreshStarted.open()
+                await refreshRelease.wait()
+                return IPCCommandResult(ok: true, status: current, message: "Новые правила ожидают списки: geosite-netflix")
+            }
+            return IPCCommandResult(ok: true, status: current, message: nil)
+        }
+
+        _ = raceVM.routingViewModel.addGeoRule("geosite:netflix")
+        await refreshStarted.wait()
+
+        // Supersede ruleSetSyncGeneration by disconnecting / editing rules while post-download refreshSession is in flight.
+        _ = raceVM.routingViewModel.removeGeoRule("geosite:netflix")
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(!raceVM.hasPendingRules)
+
+        refreshRelease.open()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(!raceVM.hasPendingRules)
+    }
+
     @Test("Round 2: updateProfile and deleteProfile on selected profile reject pre-mutation when isActionInFlight while non-selected profiles succeed")
     func round2ProfileUpdateDeleteInFlightConsistency() async throws {
         let root = try makeTempDir()
@@ -1709,7 +1821,7 @@ struct ViewModelsTests {
 
     private func makeAppViewModel(
         root: URL,
-        helper: MockHelperController,
+        helper: any HelperControlling,
         externalIPService: any ExternalIPFetching = MockExternalIPFetcher { "198.51.100.42" },
         bypassPingService: any BypassPinging = MockBypassPinger { _ in 18 },
         processDiscovery: any ProcessDiscovering = MockProcessDiscoverer(),
@@ -1784,5 +1896,111 @@ private final class AsyncGate: @unchecked Sendable {
         for waiter in waiters {
             waiter.resume()
         }
+    }
+}
+
+private final class RaceMockHelperController: HelperControlling, @unchecked Sendable {
+    private struct State: Sendable {
+        var currentStatus: SessionStatus = .initial
+        var onFetchConnections: (@Sendable () async throws -> [ConnectionSnapshot])?
+        var onRefreshSession: (@Sendable (RoutingRules, String, SessionStatus) async throws -> IPCCommandResult)?
+        var pushContinuations: [UUID: AsyncStream<HelperPushEvent>.Continuation] = [:]
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(
+        onFetchConnections: (@Sendable () async throws -> [ConnectionSnapshot])? = nil,
+        onRefreshSession: (@Sendable (RoutingRules, String, SessionStatus) async throws -> IPCCommandResult)? = nil
+    ) {
+        self.lock = OSAllocatedUnfairLock(
+            initialState: State(
+                onFetchConnections: onFetchConnections,
+                onRefreshSession: onRefreshSession
+            )
+        )
+    }
+
+    func setAsyncRefreshHandler(
+        _ handler: @escaping @Sendable (RoutingRules, String, SessionStatus) async throws -> IPCCommandResult
+    ) {
+        lock.withLock { $0.onRefreshSession = handler }
+    }
+
+    var statusStream: AsyncStream<HelperPushEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            lock.withLock { $0.pushContinuations[id] = continuation }
+            continuation.onTermination = { [weak self] _ in
+                _ = self?.lock.withLock { $0.pushContinuations.removeValue(forKey: id) }
+            }
+        }
+    }
+
+    func emitPush(_ event: HelperPushEvent) {
+        let continuations = lock.withLock { state -> [AsyncStream<HelperPushEvent>.Continuation] in
+            if case .sessionStatus(let status) = event {
+                state.currentStatus = status
+            }
+            return Array(state.pushContinuations.values)
+        }
+        for continuation in continuations {
+            continuation.yield(event)
+        }
+    }
+
+    func finishStreams() {
+        let continuations = lock.withLock { state -> [AsyncStream<HelperPushEvent>.Continuation] in
+            let all = Array(state.pushContinuations.values)
+            state.pushContinuations.removeAll()
+            return all
+        }
+        for continuation in continuations {
+            continuation.finish()
+        }
+    }
+
+    func connectSocket() async throws {}
+    func disconnectSocket() async {}
+    func reconnect() async throws {}
+    func hello(appVersion: String) async throws -> HelloReply {
+        let status = lock.withLock { $0.currentStatus }
+        return HelloReply(
+            helperVersion: appVersion,
+            protocolVersion: IPCProtocolConstants.protocolVersion,
+            coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+            status: status
+        )
+    }
+    func fetchStatus() async throws -> SessionStatus { lock.withLock { $0.currentStatus } }
+    func connectSession(url: String, rules: RoutingRules, dataDir: String, replace: Bool) async throws -> IPCCommandResult {
+        IPCCommandResult(ok: true, status: lock.withLock { $0.currentStatus }, message: nil)
+    }
+    func refreshSession(rules: RoutingRules, dataDir: String) async throws -> IPCCommandResult {
+        let (handler, status) = lock.withLock { ($0.onRefreshSession, $0.currentStatus) }
+        if let handler {
+            return try await handler(rules, dataDir, status)
+        }
+        return IPCCommandResult(ok: true, status: status, message: nil)
+    }
+    func disconnectSession() async throws -> IPCCommandResult {
+        IPCCommandResult(ok: true, status: SessionStatus(sessionID: 1, revision: 99, phase: .disconnected, stage: .idle), message: nil)
+    }
+    func resetNetwork() async throws -> IPCCommandResult {
+        IPCCommandResult(ok: true, status: lock.withLock { $0.currentStatus }, message: nil)
+    }
+    func fetchConnections() async throws -> [ConnectionSnapshot] {
+        let handler = lock.withLock { $0.onFetchConnections }
+        if let handler {
+            return try await handler()
+        }
+        return []
+    }
+    func fetchDiagnostics(appVersion: String) async throws -> DiagnosticExport {
+        DiagnosticExport(appVersion: appVersion, events: [])
+    }
+    func notifyNetworkChange(_ reason: NetworkChangeReason) async {}
+    func setDebugLogging(_ enabled: Bool) async throws -> IPCCommandResult {
+        IPCCommandResult(ok: true, status: lock.withLock { $0.currentStatus }, message: nil)
     }
 }

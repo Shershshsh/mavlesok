@@ -466,9 +466,9 @@ public final class AppViewModel {
 
     public var selectedProfile: ProfileItem? {
         guard let selectedProfileID else {
-            return profiles.first
+            return nil
         }
-        return profiles.first { $0.id == selectedProfileID } ?? profiles.first
+        return profiles.first { $0.id == selectedProfileID }
     }
 
     public var canConnect: Bool {
@@ -708,7 +708,7 @@ public final class AppViewModel {
 
     @discardableResult
     public func updateProfile(id: UUID, name: String, url: String) async throws -> ProfileItem {
-        let wasSelected = (selectedProfileID == id)
+        let wasSelected = (selectedProfile?.id == id)
         let previousURL = profiles.first { $0.id == id }?.url
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlChanged = (previousURL != trimmedURL)
@@ -731,7 +731,7 @@ public final class AppViewModel {
     }
 
     public func deleteProfile(id: UUID) async throws {
-        let wasSelected = (selectedProfileID == id)
+        let wasSelected = (selectedProfile?.id == id)
         if wasSelected && (isActionInFlight || phase == .stopping) {
             throw AppViewModelError.sessionTransitionInProgress
         }
@@ -883,7 +883,7 @@ public final class AppViewModel {
     public func setDebugLoggingEnabled(_ enabled: Bool) async {
         let markerURL = logsDirectoryURL.appendingPathComponent("debug.enabled", isDirectory: false)
         do {
-            try FileManager.default.createDirectory(at: logsDirectoryURL, withIntermediateDirectories: true)
+            try AtomicFileWriter.createDirectoryIfNeeded(logsDirectoryURL, permissions: 0o755)
             if enabled {
                 if !FileManager.default.fileExists(atPath: markerURL.path) {
                     try Data().write(to: markerURL, options: .atomic)
@@ -1042,7 +1042,9 @@ public final class AppViewModel {
                     self.applySessionStatus(incomingStatus)
                 case .sessionMessage(let message):
                     if message.contains("ожидают списки") {
-                        self.hasPendingRules = true
+                        if !self.isActiveProfileXray {
+                            self.hasPendingRules = true
+                        }
                         self.appendLog(level: .warn, message: message)
                     } else if message.contains("Не удалось") {
                         self.appendLog(level: .error, message: message)
@@ -1293,11 +1295,14 @@ public final class AppViewModel {
                             rules: latestRules,
                             dataDir: dataDir.path
                         )
+                        guard !Task.isCancelled, self.ruleSetSyncGeneration == generation else { return }
                         self.applySessionStatus(refreshResult.status)
                         if refreshResult.ok {
                             if let message = refreshResult.message, !message.isEmpty {
                                 if message.contains("ожидают списки") {
-                                    self.hasPendingRules = true
+                                    if !self.isActiveProfileXray {
+                                        self.hasPendingRules = true
+                                    }
                                     self.appendLog(level: .warn, message: message)
                                 } else {
                                     self.appendLog(level: .success, message: message)
@@ -1310,6 +1315,7 @@ public final class AppViewModel {
                             self.appendLog(level: .error, message: errorMessage)
                         }
                     } catch {
+                        guard !Task.isCancelled, self.ruleSetSyncGeneration == generation else { return }
                         self.appendLog(
                             level: .error,
                             message: "Не удалось применить отложенные правила после загрузки списков: \(error.localizedDescription)"
@@ -1331,7 +1337,7 @@ public final class AppViewModel {
         invalidateConnectionMetrics(clearValues: false)
 
         let expectedSessionID = status.sessionID
-        let expectedProfileID = selectedProfileID
+        let expectedProfileID = selectedProfile?.id
         let profileURL = selectedProfile?.url
         let gen = metricsGeneration
 
@@ -1343,7 +1349,7 @@ public final class AppViewModel {
                   let self,
                   self.metricsGeneration == gen,
                   self.status.sessionID == expectedSessionID,
-                  self.selectedProfileID == expectedProfileID,
+                  self.selectedProfile?.id == expectedProfileID,
                   (self.status.phase == .ready || self.status.phase == .degraded)
             else {
                 return
@@ -1384,7 +1390,7 @@ public final class AppViewModel {
                   self.metricsGeneration == expectedMetricsGeneration,
                   self.pingGeneration == localPingGen,
                   self.status.sessionID == expectedSessionID,
-                  self.selectedProfileID == expectedProfileID,
+                  self.selectedProfile?.id == expectedProfileID,
                   (self.status.phase == .ready || self.status.phase == .degraded)
             else {
                 return

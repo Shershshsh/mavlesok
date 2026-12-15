@@ -217,6 +217,8 @@ struct ProfileAndHelperClientTests {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(root.path, 0o755)
+        _ = Darwin.chmod(dataDir.path, 0o755)
 
         let logger = RollingLogger(logsDirectory: logsDir)
         let utunState = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -841,11 +843,19 @@ struct ProfileAndHelperClientTests {
         #expect(sawRestartPush)
     }
 
+    private static func configureNoSigPipe(_ fds: [Int32]) {
+        for fd in fds where fd >= 0 {
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        }
+    }
+
     @Test("Pre-send closing SocketSession retries transparently and concurrent send+close does not crash or touch closed FDs")
     func preSendRetryAndConcurrentSendCloseSafety() async throws {
         // 1. Direct SocketSession test: sendRequest on already-shutting-down session throws .writeFailedBeforeSend
         var pair: [Int32] = [-1, -1]
         #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        Self.configureNoSigPipe(pair)
         var stopPipe: [Int32] = [-1, -1]
         #expect(Darwin.pipe(&stopPipe) == 0)
         defer { _ = Darwin.close(pair[1]) }
@@ -1051,5 +1061,117 @@ struct ProfileAndHelperClientTests {
 
         await server.stop()
         await context.session.shutdown()
+    }
+
+    @Test("ProfileStore selectProfile(id: nil) preserves nil selectedProfile and writes 0600 metadata")
+    func profileStoreSelectNilPreservesNilAndWrites0600() throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataURL = root.appendingPathComponent("profiles-meta.json", isDirectory: false)
+        let store = ProfileStore(metadataURL: metadataURL, secretStore: InMemorySecretStore())
+        _ = try store.addProfile(name: "One", url: Self.sampleVLESSURL)
+        #expect(store.selectedProfile != nil)
+
+        try store.selectProfile(id: nil)
+        #expect(store.selectedProfileID == nil)
+        #expect(store.selectedProfile == nil)
+
+        var st = stat()
+        #expect(Darwin.lstat(metadataURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+    }
+
+    @Test("SocketSession.enqueueWrite does not write bytes after request is cancelled before write dequeue")
+    func socketSessionCancelledRequestDoesNotWriteBytes() async throws {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        Self.configureNoSigPipe(fds)
+        var stopFDs: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&stopFDs) == 0)
+
+        let peerFD = fds[1]
+        var peerClosed = false
+        defer {
+            if !peerClosed {
+                _ = Darwin.close(peerFD)
+            }
+        }
+
+        let session = SocketSession(
+            fd: fds[0],
+            stopReadFD: stopFDs[0],
+            stopWriteFD: stopFDs[1],
+            maxFrameBytes: 1024 * 1024
+        )
+        session.start(onPush: { _ in }, onClosed: { _, _ in })
+
+        // Saturate the Unix stream buffer with request 1 so writeQueue blocks inside writeAll(request 1).
+        let bigPayload = Data(repeating: 0x41, count: 512 * 1024)
+        let markerPayload = Data("CANCELLED_MARKER_REQUEST\n".utf8)
+
+        let task1 = Task {
+            try await session.sendRequest(id: 1, wireData: bigPayload, timeoutSeconds: 15.0, commandName: "big")
+        }
+
+        // Wait until peerFD sees POLLIN (proving writeQueue started writeAll for request 1 without draining it).
+        var pfd = pollfd(fd: peerFD, events: Int16(POLLIN), revents: 0)
+        let pollReady = Darwin.poll(&pfd, 1, 2_000)
+        #expect(pollReady > 0)
+
+        // Enqueue request 2 behind blocked write #1, then cancel request 2 before draining peerFD.
+        let task2 = Task {
+            try await session.sendRequest(id: 2, wireData: markerPayload, timeoutSeconds: 5.0, commandName: "cancelled")
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        task2.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task2.value
+        }
+
+        // Now close peerFD (or drain it cleanly) and capture everything written by SocketSession.
+        // Better: drain peerFD concurrently while closing session cleanly after request 1 finishes writing.
+        let readerTask = Task.detached { () -> Data in
+            var received = Data()
+            var buf = [UInt8](repeating: 0, count: 65_536)
+            // Drain bigPayload bytes (and verify no extra marker bytes follow).
+            while received.count < bigPayload.count {
+                let n = Darwin.read(peerFD, &buf, buf.count)
+                if n > 0 {
+                    received.append(contentsOf: buf.prefix(n))
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            // Send reply for request 1 so task1 resolves cleanly, then read until EOF after shutdown.
+            let reply1 = try? IPCEnvelope(id: 1, message: .statusReply(.initial)).encodeNDJSONLine()
+            if let reply1 {
+                _ = reply1.withUnsafeBytes { raw in
+                    Darwin.write(peerFD, raw.baseAddress!, raw.count)
+                }
+            }
+            var extraPoll = pollfd(fd: peerFD, events: Int16(POLLIN), revents: 0)
+            while Darwin.poll(&extraPoll, 1, 80) > 0 {
+                let n = Darwin.read(peerFD, &buf, buf.count)
+                if n > 0 {
+                    received.append(contentsOf: buf.prefix(n))
+                } else {
+                    break
+                }
+            }
+            return received
+        }
+
+        _ = try? await task1.value
+        await session.shutdownAndWait(explicit: true, reason: "test done")
+        let capturedBytes = await readerTask.value
+        _ = Darwin.close(peerFD)
+        peerClosed = true
+
+        #expect(capturedBytes == bigPayload)
+        #expect(capturedBytes.range(of: markerPayload) == nil)
     }
 }

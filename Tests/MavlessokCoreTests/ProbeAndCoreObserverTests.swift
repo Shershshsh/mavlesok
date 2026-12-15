@@ -908,10 +908,6 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
         }
         _ = Darwin.fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
         _ = Darwin.fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
-        let writeFlags = Darwin.fcntl(pipeFDs[1], F_GETFL, 0)
-        if writeFlags >= 0 {
-            _ = Darwin.fcntl(pipeFDs[1], F_SETFL, writeFlags | O_NONBLOCK)
-        }
 
         self.fd = socketFD
         self.wakeReadFD = pipeFDs[0]
@@ -920,13 +916,13 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
     }
 
     func cancelAccept() {
-        let writeFD: Int32 = lock.withLock {
+        lock.withLock {
             cancelled = true
-            return wakeWriteFD
-        }
-        if writeFD >= 0 {
-            var byte: UInt8 = 1
-            _ = Darwin.write(writeFD, &byte, 1)
+            if wakeWriteFD >= 0 {
+                // Closing the write end wakes poll() via POLLHUP without risking SIGPIPE against close().
+                _ = Darwin.close(wakeWriteFD)
+                wakeWriteFD = -1
+            }
         }
     }
 
@@ -942,7 +938,7 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
         guard pollRes > 0 else {
             return nil
         }
-        if (pfds[1].revents & Int16(POLLIN)) != 0 || lock.withLock({ cancelled }) {
+        if (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 || lock.withLock({ cancelled }) {
             return nil
         }
         guard (pfds[0].revents & Int16(POLLIN)) != 0 else {
@@ -966,7 +962,10 @@ private final class LoopbackAcceptListener: @unchecked Sendable {
             pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)
         ]
         let readPoll = Darwin.poll(&readPfds, 2, 1_500)
-        guard readPoll > 0, (readPfds[1].revents & Int16(POLLIN)) == 0, !lock.withLock({ cancelled }) else {
+        guard readPoll > 0,
+              (readPfds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0,
+              !lock.withLock({ cancelled })
+        else {
             return nil
         }
 

@@ -269,8 +269,13 @@ public actor RuleSetManager {
     public static let ttlSeconds: TimeInterval = 24 * 60 * 60
     public static let maxDownloadBytes: Int = 32 * 1024 * 1024
     public static let adsRuleSetTag = "geosite-category-ads-all"
+    public static let defaultDecompileTimeout: Duration = .seconds(30)
 
-    public init() {}
+    public let decompileTimeout: Duration
+
+    public init(decompileTimeout: Duration = RuleSetManager.defaultDecompileTimeout) {
+        self.decompileTimeout = decompileTimeout
+    }
 
     /// Returns `<dataDir>/geo-v1.13`.
     public nonisolated static func cacheDirectory(in dataDir: URL) -> URL {
@@ -364,13 +369,17 @@ public actor RuleSetManager {
 
         let geoDir = Self.cacheDirectory(in: dataDir)
         do {
-            try FileManager.default.createDirectory(at: geoDir, withIntermediateDirectories: true)
+            try AtomicFileWriter.createDirectoryIfNeeded(geoDir, permissions: 0o755)
         } catch {
             return Dictionary(uniqueKeysWithValues: uniqueTags.map { ($0, .failure(error)) })
         }
 
         var results: [String: Result<URL, Error>] = [:]
         for tag in uniqueTags {
+            if Task.isCancelled {
+                results[tag] = .failure(CancellationError())
+                continue
+            }
             do {
                 let savedURL = try await downloadAndVerifySingle(
                     tag: tag,
@@ -379,6 +388,8 @@ public actor RuleSetManager {
                     fetcher: fetcher
                 )
                 results[tag] = .success(savedURL)
+            } catch let error as CancellationError {
+                results[tag] = .failure(error)
             } catch {
                 results[tag] = .failure(error)
             }
@@ -443,11 +454,21 @@ public actor RuleSetManager {
             }
         }
 
-        let processResult = try await Self.runSingBoxDecompile(
-            singBoxPath: singBoxPath,
-            candidateURL: candidateURL,
-            outputURL: decompileOutputURL
-        )
+        let processResult: ProcessCommandOutput
+        do {
+            processResult = try await Self.runSingBoxDecompile(
+                singBoxPath: singBoxPath,
+                candidateURL: candidateURL,
+                outputURL: decompileOutputURL,
+                timeout: decompileTimeout
+            )
+        } catch let error as ProcessCommandError {
+            throw RuleSetError.verificationFailed(
+                tag: resolvedSpec.tag,
+                exitCode: -1,
+                detail: error.localizedDescription
+            )
+        }
 
         guard processResult.exitCode == 0,
               FileManager.default.fileExists(atPath: decompileOutputURL.path) else {
@@ -497,53 +518,19 @@ public actor RuleSetManager {
     private nonisolated static func runSingBoxDecompile(
         singBoxPath: String,
         candidateURL: URL,
-        outputURL: URL
-    ) async throws -> (exitCode: Int32, stderr: String) {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: singBoxPath)
-                    process.arguments = [
-                        "rule-set",
-                        "decompile",
-                        candidateURL.path,
-                        "--output",
-                        outputURL.path
-                    ]
-
-                    let stdoutPipe = Pipe()
-                    let stderrPipe = Pipe()
-                    process.standardOutput = stdoutPipe
-                    process.standardError = stderrPipe
-
-                    try process.run()
-
-                    let group = DispatchGroup()
-                    let stderrBox = OSAllocatedUnfairLock<Data>(initialState: Data())
-
-                    group.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                        group.leave()
-                    }
-
-                    group.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                        stderrBox.withLock { $0 = errData }
-                        group.leave()
-                    }
-
-                    group.wait()
-                    process.waitUntilExit()
-
-                    let stderr = stderrBox.withLock { String(decoding: $0, as: UTF8.self) }
-                    continuation.resume(returning: (exitCode: process.terminationStatus, stderr: stderr))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        outputURL: URL,
+        timeout: Duration = defaultDecompileTimeout
+    ) async throws -> ProcessCommandOutput {
+        try await ProcessCommandRunner.run(
+            singBoxPath,
+            arguments: [
+                "rule-set",
+                "decompile",
+                candidateURL.path,
+                "--output",
+                outputURL.path
+            ],
+            timeout: timeout
+        )
     }
 }

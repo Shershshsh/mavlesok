@@ -268,6 +268,8 @@ struct UnixSocketServerTests {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(root.path, 0o755)
+        _ = Darwin.chmod(dataDir.path, 0o755)
 
         var cacheDir: URL?
         if useCacheDirectory {
@@ -318,6 +320,7 @@ struct UnixSocketServerTests {
 
         let validDir = root.appendingPathComponent("valid-data", isDirectory: true)
         try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        #expect(Darwin.chmod(validDir.path, 0o755) == 0)
         let uid = getuid()
 
         let resolved = try PathSecurity.validateDataDirectory(validDir.path, expectedOwnerUID: uid)
@@ -379,6 +382,14 @@ struct UnixSocketServerTests {
         #expect(throws: PathSecurityError.self) {
             _ = try PathSecurity.validateDataDirectory(writableDir.path, expectedOwnerUID: uid)
         }
+
+        // Group-writable directory (0o775) is rejected
+        let groupWritableDir = root.appendingPathComponent("group-writable", isDirectory: true)
+        try FileManager.default.createDirectory(at: groupWritableDir, withIntermediateDirectories: true)
+        #expect(Darwin.chmod(groupWritableDir.path, 0o775) == 0)
+        #expect(throws: PathSecurityError.self) {
+            _ = try PathSecurity.validateDataDirectory(groupWritableDir.path, expectedOwnerUID: uid)
+        }
     }
 
     @Test("PathSecurity validates internal data files and rejects symlink escapes inside dataDir")
@@ -390,6 +401,8 @@ struct UnixSocketServerTests {
         let dataDir = root.appendingPathComponent("data", isDirectory: true)
         let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
         try FileManager.default.createDirectory(at: geoDir, withIntermediateDirectories: true)
+        #expect(Darwin.chmod(dataDir.path, 0o755) == 0)
+        #expect(Darwin.chmod(geoDir.path, 0o755) == 0)
 
         let outsideSecret = root.appendingPathComponent("secret.json", isDirectory: false)
         try Data("{}".utf8).write(to: outsideSecret)
@@ -402,6 +415,9 @@ struct UnixSocketServerTests {
         try Data("{}".utf8).write(to: insideURL)
         try Data("{}".utf8).write(to: outsideURL)
         try Data([0x01, 0x02]).write(to: srsURL)
+        #expect(Darwin.chmod(insideURL.path, 0o644) == 0)
+        #expect(Darwin.chmod(outsideURL.path, 0o644) == 0)
+        #expect(Darwin.chmod(srsURL.path, 0o644) == 0)
         let rules = RoutingRules(routingMode: .rule, domains: [], geoRules: ["russia_pack", "geosite:telegram"], processes: [])
         try PathSecurity.validateDataFilesIfPresent(in: dataDir, rules: rules, expectedOwnerUID: uid)
 
@@ -415,6 +431,7 @@ struct UnixSocketServerTests {
         // Restore inside.json, replace .srs with dangling symlink -> rejected
         try FileManager.default.removeItem(at: insideURL)
         try Data("{}".utf8).write(to: insideURL)
+        #expect(Darwin.chmod(insideURL.path, 0o644) == 0)
         try FileManager.default.removeItem(at: srsURL)
         try FileManager.default.createSymbolicLink(atPath: srsURL.path, withDestinationPath: "/nonexistent/outside.srs")
         #expect(throws: PathSecurityError.self) {
@@ -428,6 +445,20 @@ struct UnixSocketServerTests {
         #expect(throws: PathSecurityError.self) {
             try PathSecurity.validateDataFilesIfPresent(in: dataDir, rules: rules, expectedOwnerUID: uid)
         }
+
+        // Group-writable .srs (0o664) -> rejected
+        #expect(Darwin.chmod(srsURL.path, 0o664) == 0)
+        #expect(throws: PathSecurityError.self) {
+            try PathSecurity.validateDataFilesIfPresent(in: dataDir, rules: rules, expectedOwnerUID: uid)
+        }
+        #expect(Darwin.chmod(srsURL.path, 0o644) == 0)
+
+        // Group-writable geo-v1.13 directory (0o775) -> rejected
+        #expect(Darwin.chmod(geoDir.path, 0o775) == 0)
+        #expect(throws: PathSecurityError.self) {
+            try PathSecurity.validateDataFilesIfPresent(in: dataDir, rules: rules, expectedOwnerUID: uid)
+        }
+        #expect(Darwin.chmod(geoDir.path, 0o755) == 0)
 
         // Replace geo-v1.13 with a symlink pointing outside -> rejected
         try FileManager.default.removeItem(at: geoDir)
@@ -1028,7 +1059,9 @@ struct UnixSocketServerTests {
         versionProc.executableURL = helperURL
         versionProc.arguments = ["--version"]
         let versionOut = Pipe()
+        versionProc.standardInput = FileHandle.nullDevice
         versionProc.standardOutput = versionOut
+        versionProc.standardError = FileHandle.nullDevice
         try versionProc.run()
         versionProc.waitUntilExit()
         #expect(versionProc.terminationStatus == 0)
@@ -1062,6 +1095,9 @@ struct UnixSocketServerTests {
             "--auto-stop-seconds", "30",
             "--helper-version", "1.2.9-test"
         ]
+        daemon.standardInput = FileHandle.nullDevice
+        daemon.standardOutput = FileHandle.nullDevice
+        daemon.standardError = FileHandle.nullDevice
         try daemon.run()
         defer {
             if daemon.isRunning {
@@ -1394,8 +1430,12 @@ struct UnixSocketServerTests {
             "--allowed-uid", String(getuid()),
             "--cores-dir", coresDir.path,
             "--state-dir", stateDir.path,
-            "--logs-dir", logsDir.path
+            "--logs-dir", logsDir.path,
+            "--auto-stop-seconds", "30"
         ]
+        daemon.standardInput = FileHandle.nullDevice
+        daemon.standardOutput = FileHandle.nullDevice
+        daemon.standardError = FileHandle.nullDevice
         try daemon.run()
         defer {
             if daemon.isRunning {
@@ -1599,5 +1639,180 @@ struct UnixSocketServerTests {
 
         await server.stop()
         await context.session.shutdown()
+    }
+
+    @Test("HelperConfiguration validates CLI directory/prefix flags and UnixSocketServer enforces segment boundaries")
+    func cliDirectoryFlagsAndClientPrefixBoundaryEnforcement() async throws {
+        // 1. --cores-dir, --state-dir, --logs-dir, --allowed-client-prefix, --socket-path reject relative, root '/', '.', '..', and NUL.
+        for flag in ["--cores-dir", "--state-dir", "--logs-dir", "--allowed-client-prefix", "--socket-path"] {
+            for badValue in ["relative/path", "/", "/.", "/..", "/tmp/./sub", "/tmp/../etc", "/tmp/bad\0path"] {
+                #expect(throws: HelperCLIError.self) {
+                    _ = try HelperConfiguration.parse(arguments: ["MavlessokHelper", flag, badValue])
+                }
+            }
+        }
+
+        // 2. Pure segment boundary matching: /tmp/foo MUST NOT match /tmp/foobar/evil.
+        #expect(UnixSocketServer.executablePath("/tmp/foo/client", matchesPrefix: "/tmp/foo"))
+        #expect(UnixSocketServer.executablePath("/tmp/foo", matchesPrefix: "/tmp/foo"))
+        #expect(UnixSocketServer.executablePath("/tmp/foo/client", matchesPrefix: "/tmp/foo/"))
+        #expect(!UnixSocketServer.executablePath("/tmp/foobar/evil", matchesPrefix: "/tmp/foo"))
+        #expect(!UnixSocketServer.executablePath("/tmp/foobar/evil", matchesPrefix: "/tmp/foo/"))
+        #expect(!UnixSocketServer.executablePath("/tmp/foo", matchesPrefix: "/tmp/foo/"))
+        #expect(!UnixSocketServer.executablePath("/tmp/foo/client", matchesPrefix: "/"))
+
+        // 3. Live UnixSocketServer peer verification rejects a truncated segment prefix of our own executable path.
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = Darwin.proc_pidpath(getpid(), &pathBuffer, UInt32(pathBuffer.count))
+        #expect(pathLen > 0)
+        let ownPath = String(decoding: pathBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let partialExecutablePrefix = String(ownPath.dropLast())
+        #expect(ownPath.hasPrefix(partialExecutablePrefix))
+        #expect(!UnixSocketServer.executablePath(ownPath, matchesPrefix: partialExecutablePrefix))
+
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = try makeSessionContext(root: root)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let rejectingServer = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger,
+            allowedClientExecutablePrefixes: [partialExecutablePrefix]
+        )
+        try await rejectingServer.start()
+        let rejectedClient = try TestUnixSocketClient(socketPath: socketPath)
+        #expect(try rejectedClient.readEnvelope(timeoutSeconds: 2.0) == nil)
+        await rejectingServer.stop()
+
+        let ownDirPrefix = URL(fileURLWithPath: ownPath).deletingLastPathComponent().path
+        let acceptingServer = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger,
+            allowedClientExecutablePrefixes: [ownDirPrefix]
+        )
+        try await acceptingServer.start()
+        let acceptedClient = try TestUnixSocketClient(socketPath: socketPath)
+        let initialPush = try #require(try acceptedClient.readEnvelope(timeoutSeconds: 2.0))
+        #expect(initialPush.id == 0)
+        await acceptingServer.stop()
+        await context.session.shutdown()
+    }
+
+    @Test("UnixSocketServer executes pipelined mutating commands strictly in wire arrival order and awaits in-flight commands on stop")
+    func unixSocketServerPipelinedCommandsPreserveWireOrderAndAwaitStop() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let context = try makeSessionContext(root: root)
+        let socketPath = makeTestSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            allowedUID: getuid(),
+            sessionActor: context.session,
+            logger: context.logger
+        )
+        try await server.start()
+
+        let client = try TestUnixSocketClient(socketPath: socketPath)
+        _ = try client.readEnvelope() // initial session_status
+
+        // Pipeline [connect(1), status(2), disconnect(3), status(4)] in a single raw write across repeated cycles.
+        for cycle in 0..<6 {
+            let baseID = UInt64(cycle * 4 + 1)
+            let envelopes = [
+                IPCEnvelope(
+                    id: baseID,
+                    message: .connect(
+                        ConnectPayload(url: Self.sampleVLESSURL, rules: .default, dataDir: context.dataDir.path, replace: false)
+                    )
+                ),
+                IPCEnvelope(id: baseID + 1, message: .status),
+                IPCEnvelope(id: baseID + 2, message: .disconnect),
+                IPCEnvelope(id: baseID + 3, message: .status)
+            ]
+            var wireBatch = Data()
+            for env in envelopes {
+                wireBatch.append(try env.encodeNDJSONLine())
+            }
+            try client.sendRaw(wireBatch)
+
+            var replyByID: [UInt64: IPCMessage] = [:]
+            for _ in 0..<40 where replyByID.count < 4 {
+                guard let env = try client.readEnvelope(timeoutSeconds: 3.0) else { break }
+                if env.id >= baseID && env.id <= baseID + 3 {
+                    replyByID[env.id] = env.message
+                }
+            }
+            #expect(replyByID.count == 4)
+
+            guard case .commandResult(let connectRes) = replyByID[baseID],
+                  case .statusReply(let midStatus) = replyByID[baseID + 1],
+                  case .commandResult(let disconnectRes) = replyByID[baseID + 2],
+                  case .statusReply(let finalStatus) = replyByID[baseID + 3]
+            else {
+                Issue.record("Missing expected replies for cycle \(cycle)")
+                break
+            }
+            #expect(connectRes.ok)
+            #expect(connectRes.status.phase == .ready)
+            #expect(midStatus.phase == .ready)
+            #expect(disconnectRes.ok)
+            #expect(disconnectRes.status.phase == .disconnected)
+            #expect(finalStatus.phase == .disconnected)
+            #expect(await context.session.currentStatus().phase == .disconnected)
+        }
+
+        // Verify stop() cancels and awaits any in-flight command consumer cleanly.
+        try client.send(
+            IPCEnvelope(
+                id: 999,
+                message: .connect(
+                    ConnectPayload(url: Self.sampleVLESSURL, rules: .default, dataDir: context.dataDir.path, replace: false)
+                )
+            )
+        )
+        await server.stop()
+        await context.session.shutdown()
+    }
+
+    @Test("CoreVersionProber completes 50 sequential and 50 concurrent fast-exit subprocess probes cleanly")
+    func coreVersionProber50IterationStress() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let singBoxStub = root.appendingPathComponent("sing-box")
+        let xrayStub = root.appendingPathComponent("xray")
+        try Data("#!/bin/sh\necho 'sing-box version 1.13.21'\n".utf8).write(to: singBoxStub)
+        try Data("#!/bin/sh\necho 'Xray 26.11.9 (Xray)'\n".utf8).write(to: xrayStub)
+        #expect(Darwin.chmod(singBoxStub.path, 0o755) == 0)
+        #expect(Darwin.chmod(xrayStub.path, 0o755) == 0)
+
+        for _ in 0..<50 {
+            let versions = await CoreVersionProber.probe(singBoxPath: singBoxStub.path, xrayPath: xrayStub.path)
+            #expect(versions == CoreVersions(singBox: "1.13.21", xray: "26.11.9"))
+        }
+
+        let concurrentResults = await withTaskGroup(of: CoreVersions.self) { group in
+            for _ in 0..<50 {
+                group.addTask {
+                    await CoreVersionProber.probe(singBoxPath: singBoxStub.path, xrayPath: xrayStub.path)
+                }
+            }
+            var all: [CoreVersions] = []
+            for await item in group {
+                all.append(item)
+            }
+            return all
+        }
+        #expect(concurrentResults.count == 50)
+        #expect(concurrentResults.allSatisfy { $0 == CoreVersions(singBox: "1.13.21", xray: "26.11.9") })
     }
 }

@@ -157,17 +157,24 @@ public enum HelperInstaller: Sendable {
         case uninstall
     }
 
-    /// Returns `true` when the helper executable and `LaunchDaemon` plist are present at the standard `0755` system locations.
+    /// Returns `true` when the helper executable and `LaunchDaemon` plist are present as regular files at the expected locations.
     public static func isInstalled(
         at installPaths: HelperInstallPaths = .standard,
         fileManager: FileManager = .default
     ) -> Bool {
+        var helperIsDirectory: ObjCBool = false
+        let helperExists = fileManager.fileExists(
+            atPath: installPaths.helperBinaryPath,
+            isDirectory: &helperIsDirectory
+        ) && !helperIsDirectory.boolValue && fileManager.isExecutableFile(atPath: installPaths.helperBinaryPath)
+
         var plistIsDirectory: ObjCBool = false
         let plistExists = fileManager.fileExists(
             atPath: installPaths.launchDaemonPlistPath,
             isDirectory: &plistIsDirectory
         ) && !plistIsDirectory.boolValue
-        return fileManager.isExecutableFile(atPath: installPaths.helperBinaryPath) && plistExists
+
+        return helperExists && plistExists
     }
 
     /// Resolves the app version string reported to `MavlessokHelper --helper-version` from `Mavlessok.app`'s `Info.plist`.
@@ -392,28 +399,32 @@ public enum HelperInstaller: Sendable {
             .appendingPathComponent(".\(plistURL.lastPathComponent).XXXXXX", isDirectory: false)
             .path
 
+        let helperToolsDir = installPaths.helperToolsDirectory
+        let isSystemHelperToolsDir = (helperToolsDir == "/Library/PrivilegedHelperTools")
+
         let directoriesToCreate = deduplicatePreservingOrder([
-            installPaths.helperToolsDirectory,
+            helperToolsDir,
             installPaths.applicationSupportDirectory,
             installPaths.stateDirectory,
             installPaths.coresDirectory,
             installPaths.logsDirectory,
             installPaths.launchDaemonsDirectory
-        ])
+        ].filter { $0 != "/" })
 
         let directoriesToChown = deduplicatePreservingOrder([
-            installPaths.helperToolsDirectory,
+            helperToolsDir,
             installPaths.applicationSupportDirectory,
             installPaths.stateDirectory,
             installPaths.coresDirectory,
             installPaths.logsDirectory
-        ])
+        ].filter { $0 != "/" })
 
-        let mode755Dirs = deduplicatePreservingOrder([
-            installPaths.helperToolsDirectory,
-            installPaths.coresDirectory,
-            installPaths.logsDirectory
-        ])
+        let mode755Dirs = deduplicatePreservingOrder(
+            (isSystemHelperToolsDir ? [] : [helperToolsDir]) + [
+                installPaths.coresDirectory,
+                installPaths.logsDirectory
+            ]
+        ).filter { $0 != "/" }
 
         var copyPairs: [(source: String, destination: String, isExecutable: Bool)] = [
             (bundlePaths.helperBinaryPath, installPaths.helperBinaryPath, true),
@@ -438,11 +449,16 @@ public enum HelperInstaller: Sendable {
             "/bin/launchctl bootout \(shellQuote(installPaths.launchdServiceTarget)) >/dev/null 2>&1 || true",
             "/bin/rm -f \(shellQuote(installPaths.socketPath))",
             "/bin/mkdir -p " + directoriesToCreate.map(shellQuote).joined(separator: " "),
-            "/usr/sbin/chown root:wheel " + directoriesToChown.map(shellQuote).joined(separator: " "),
-            "/bin/chmod 755 " + mode755Dirs.map(shellQuote).joined(separator: " "),
-            "/bin/chmod 700 \(shellQuote(installPaths.stateDirectory))",
-            "/bin/rm -f " + destinationFilesToReplace.map(shellQuote).joined(separator: " ")
+            "/usr/sbin/chown root:wheel " + directoriesToChown.map(shellQuote).joined(separator: " ")
         ]
+        if !mode755Dirs.isEmpty {
+            lines.append("/bin/chmod 755 " + mode755Dirs.map(shellQuote).joined(separator: " "))
+        }
+        if isSystemHelperToolsDir {
+            lines.append("/bin/chmod 1755 \(shellQuote(helperToolsDir))")
+        }
+        lines.append("/bin/chmod 700 \(shellQuote(installPaths.stateDirectory))")
+        lines.append("/bin/rm -f " + destinationFilesToReplace.map(shellQuote).joined(separator: " "))
 
         for pair in copyPairs {
             lines.append("/bin/cp -f \(shellQuote(pair.source)) \(shellQuote(pair.destination))")
@@ -743,20 +759,25 @@ public enum HelperInstaller: Sendable {
             throw HelperInstallerError.invalidInstallPath(name: "label", path: paths.label)
         }
 
-        let pathFields: [(name: String, value: String)] = [
-            ("helperBinaryPath", paths.helperBinaryPath),
-            ("applicationSupportDirectory", paths.applicationSupportDirectory),
-            ("coresDirectory", paths.coresDirectory),
-            ("stateDirectory", paths.stateDirectory),
-            ("logsDirectory", paths.logsDirectory),
-            ("socketDirectory", paths.socketDirectory),
-            ("socketPath", paths.socketPath),
-            ("launchDaemonPlistPath", paths.launchDaemonPlistPath),
-            ("installedApplicationPrefix", paths.installedApplicationPrefix)
+        let pathFields: [(name: String, value: String, requireNonRootParent: Bool)] = [
+            ("helperBinaryPath", paths.helperBinaryPath, true),
+            ("applicationSupportDirectory", paths.applicationSupportDirectory, false),
+            ("coresDirectory", paths.coresDirectory, false),
+            ("stateDirectory", paths.stateDirectory, false),
+            ("logsDirectory", paths.logsDirectory, false),
+            ("socketDirectory", paths.socketDirectory, false),
+            ("socketPath", paths.socketPath, true),
+            ("launchDaemonPlistPath", paths.launchDaemonPlistPath, true),
+            ("installedApplicationPrefix", paths.installedApplicationPrefix, false)
         ]
 
         for field in pathFields {
-            try validateSafeAbsolutePath(field.value, fieldName: field.name, isBundleError: false)
+            try validateSafeAbsolutePath(
+                field.value,
+                fieldName: field.name,
+                isBundleError: false,
+                requireNonRootParent: field.requireNonRootParent
+            )
         }
     }
 
@@ -769,13 +790,13 @@ public enum HelperInstaller: Sendable {
             ("geoipDataPath", paths.geoipDataPath)
         ]
         for field in required {
-            try validateSafeAbsolutePath(field.value, fieldName: field.name, isBundleError: true)
+            try validateSafeAbsolutePath(field.value, fieldName: field.name, isBundleError: true, requireNonRootParent: true)
         }
         if let inside = paths.insideBaseListPath {
-            try validateSafeAbsolutePath(inside, fieldName: "insideBaseListPath", isBundleError: true)
+            try validateSafeAbsolutePath(inside, fieldName: "insideBaseListPath", isBundleError: true, requireNonRootParent: true)
         }
         if let outside = paths.outsideBaseListPath {
-            try validateSafeAbsolutePath(outside, fieldName: "outsideBaseListPath", isBundleError: true)
+            try validateSafeAbsolutePath(outside, fieldName: "outsideBaseListPath", isBundleError: true, requireNonRootParent: true)
         }
     }
 
@@ -784,7 +805,7 @@ public enum HelperInstaller: Sendable {
         return !value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
     }
 
-    private static func isSafeAbsolutePath(_ path: String) -> Bool {
+    private static func isSafeAbsolutePath(_ path: String, requireNonRootParent: Bool = false) -> Bool {
         guard isNonEmptyWithoutControlChars(path),
               path.hasPrefix("/"),
               path != "/",
@@ -800,15 +821,24 @@ public enum HelperInstaller: Sendable {
         else {
             return false
         }
+        if requireNonRootParent {
+            guard !path.hasSuffix("/"),
+                  components.count >= 2,
+                  URL(fileURLWithPath: path, isDirectory: false).deletingLastPathComponent().path != "/"
+            else {
+                return false
+            }
+        }
         return true
     }
 
     private static func validateSafeAbsolutePath(
         _ path: String,
         fieldName: String,
-        isBundleError: Bool
+        isBundleError: Bool,
+        requireNonRootParent: Bool = false
     ) throws {
-        guard isSafeAbsolutePath(path) else {
+        guard isSafeAbsolutePath(path, requireNonRootParent: requireNonRootParent) else {
             throw pathValidationError(fieldName: fieldName, value: path, isBundleError: isBundleError)
         }
     }

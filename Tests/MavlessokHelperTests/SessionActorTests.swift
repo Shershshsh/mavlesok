@@ -488,6 +488,8 @@ struct SessionActorTests {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(root.path, 0o755)
+        _ = Darwin.chmod(dataDir.path, 0o755)
         return (root, dataDir, configDir, logsDir)
     }
 
@@ -824,12 +826,18 @@ struct SessionActorTests {
         // Steady network: 1st probe failure does NOT transition to degraded, schedules retry in +3s
         await probe.setFailing()
         clock.advance(by: 10.0)
-        let firstFailureRan = await waitUntil { await probe.queryCount() == queriesAfterConnect + 1 }
+        let expectedRetryAt = clock.now.addingTimeInterval(3.0)
+        let firstFailureRan = await waitUntil {
+            guard await probe.queryCount() == queriesAfterConnect + 1 else {
+                return false
+            }
+            let nextProbeAt = await session.nextProbeDateForTesting
+            return abs(nextProbeAt.timeIntervalSince(expectedRetryAt)) < 0.001
+        }
         #expect(firstFailureRan)
 
         let statusAfterOneFailure = await session.currentStatus()
         #expect(statusAfterOneFailure.phase == .ready)
-        let expectedRetryAt = clock.now.addingTimeInterval(3.0)
         let nextProbeAt = await session.nextProbeDateForTesting
         #expect(abs(nextProbeAt.timeIntervalSince(expectedRetryAt)) < 0.001)
 
@@ -841,7 +849,14 @@ struct SessionActorTests {
         // Recover once to verify steady-state resets cleanly
         await probe.setSucceeding()
         clock.advance(by: 0.5)
-        let recovered = await waitUntil { await probe.queryCount() == queriesAfterConnect + 2 }
+        let expectedSteadyNextAt = clock.now.addingTimeInterval(10.0)
+        let recovered = await waitUntil {
+            guard await probe.queryCount() == queriesAfterConnect + 2 else {
+                return false
+            }
+            let nextProbeAt = await session.nextProbeDateForTesting
+            return abs(nextProbeAt.timeIntervalSince(expectedSteadyNextAt)) < 0.001
+        }
         #expect(recovered)
         #expect(await session.currentStatus().phase == .ready)
 
@@ -872,11 +887,25 @@ struct SessionActorTests {
         // Subsequent 2 failures must NOT trigger a second recovery_restart; stays degraded/dns_probe
         let countBeforeExtraFailures = await probe.queryCount()
         clock.advance(by: 10.0)
-        let extraFailure1 = await waitUntil { await probe.queryCount() == countBeforeExtraFailures + 1 }
+        let expectedExtra1At = clock.now.addingTimeInterval(10.0)
+        let extraFailure1 = await waitUntil {
+            guard await probe.queryCount() == countBeforeExtraFailures + 1 else {
+                return false
+            }
+            let nextProbeAt = await session.nextProbeDateForTesting
+            return abs(nextProbeAt.timeIntervalSince(expectedExtra1At)) < 0.001
+        }
         #expect(extraFailure1)
 
         clock.advance(by: 10.0)
-        let extraFailure2 = await waitUntil { await probe.queryCount() == countBeforeExtraFailures + 2 }
+        let expectedExtra2At = clock.now.addingTimeInterval(10.0)
+        let extraFailure2 = await waitUntil {
+            guard await probe.queryCount() == countBeforeExtraFailures + 2 else {
+                return false
+            }
+            let nextProbeAt = await session.nextProbeDateForTesting
+            return abs(nextProbeAt.timeIntervalSince(expectedExtra2At)) < 0.001
+        }
         #expect(extraFailure2)
 
         try await Task.sleep(for: .milliseconds(80))
@@ -2977,5 +3006,195 @@ struct SessionActorTests {
         #expect(replaceConnect.status.stage == .verifiedDNS)
 
         await session.shutdown()
+    }
+
+    @Test("idle resetNetwork DNS failure persists across idle disconnect until restore succeeds")
+    func idleResetNetworkDNSFailurePersistsAcrossDisconnectUntilRecovered() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(2),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager()
+        )
+
+        // 1. Call resetNetwork() while idle when restoreDNSFromJournal fails.
+        await network.setRestoreError(MacNetworkError.dnsRestoreFailed(services: ["Wi-Fi"], detail: "journal locked"))
+        let failedReset = await session.resetNetwork()
+        #expect(!failedReset.ok)
+        #expect(failedReset.status.phase == .failed)
+        #expect(failedReset.status.stage == .cleanup)
+        #expect(await network.restoreCalls == 1)
+
+        // 2. Subsequent idle disconnect() MUST retry restoreDNSFromJournal() and remain failed while error persists.
+        let stillFailedDisconnect = await session.disconnect()
+        #expect(!stillFailedDisconnect.ok)
+        #expect(stillFailedDisconnect.status.phase == .failed)
+        #expect(stillFailedDisconnect.status.stage == .cleanup)
+        #expect(await network.restoreCalls == 2)
+
+        // 3. Once restore clears, idle disconnect() succeeds and transitions cleanly to disconnected/idle.
+        await network.setRestoreError(nil)
+        let recoveredDisconnect = await session.disconnect()
+        #expect(recoveredDisconnect.ok)
+        #expect(recoveredDisconnect.status.phase == .disconnected)
+        #expect(recoveredDisconnect.status.stage == .idle)
+        #expect(await network.restoreCalls == 3)
+
+        await session.shutdown()
+    }
+
+    @Test("stageDataDirectoryIfNeeded opens entries non-blocking (FIFO) and rejects group-writable permissions")
+    func stageEntryRejectsFIFOAndGroupWritablePermissions() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let cacheDir = dirs.root.appendingPathComponent("cache", isDirectory: true)
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let network = MockNetworkController()
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            cacheDirectory: cacheDir,
+            tunActivationTimeout: .seconds(2),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(30),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager()
+        )
+
+        // 1. Named pipe (FIFO) at inside.json in user dataDir must fail immediately via O_NONBLOCK without hanging.
+        let insideURL = dirs.dataDir.appendingPathComponent(RussiaPackManager.insideFileName)
+        #expect(Darwin.mkfifo(insideURL.path, 0o644) == 0)
+        _ = Darwin.chmod(insideURL.path, 0o644)
+
+        let fifoResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(!fifoResult.ok)
+        #expect(fifoResult.status.phase == .failed)
+        #expect(fifoResult.status.stage == .configuration)
+        try FileManager.default.removeItem(at: insideURL)
+
+        // 2. Group-writable (0o664) inside.json is rejected.
+        try Data("{}".utf8).write(to: insideURL)
+        #expect(Darwin.chmod(insideURL.path, 0o664) == 0)
+        let groupWritableFileResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(!groupWritableFileResult.ok)
+        #expect(groupWritableFileResult.status.phase == .failed)
+        try FileManager.default.removeItem(at: insideURL)
+
+        // 3. Group-writable (0o775) user dataDir is rejected.
+        #expect(Darwin.chmod(dirs.dataDir.path, 0o775) == 0)
+        let groupWritableDirResult = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(!groupWritableDirResult.ok)
+        #expect(groupWritableDirResult.status.phase == .failed)
+
+        await session.shutdown()
+    }
+
+    @Test("oversized finite autoStopSeconds and DnsProbeClient timeoutSeconds clamp cleanly without Int64 overflow trap")
+    func oversizedFiniteDurationsClampWithoutTrap() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(2),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(50),
+            autoStopSeconds: 1e20,
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        let connectRes = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(connectRes.ok)
+        #expect(connectRes.status.phase == .ready)
+        let disconnectRes = await session.disconnect()
+        #expect(disconnectRes.ok)
+        await session.shutdown()
+
+        // Also verify DnsProbeClient clamps huge timeoutSeconds (1e20) cleanly on cancellation.
+        let sockFD = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        #expect(sockFD >= 0)
+        defer { _ = Darwin.close(sockFD) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = UInt32(INADDR_LOOPBACK).bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(sockFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        #expect(bound)
+        var actualAddr = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actualAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(sockFD, $0, &actualLen)
+            }
+        }
+        let port = UInt16(bigEndian: actualAddr.sin_port)
+        let probeClient = DnsProbeClient()
+        let packet = try DnsProbePacket.buildAQuery(domain: "example.com", id: 0x1234)
+        let probeTask = Task {
+            try await probeClient.sendQuery(packet, port: port, timeoutSeconds: 1e20)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        probeTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await probeTask.value
+        }
     }
 }

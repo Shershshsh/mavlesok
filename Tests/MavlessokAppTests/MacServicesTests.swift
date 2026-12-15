@@ -352,12 +352,17 @@ private final class FakePathMonitor: PathMonitoring, @unchecked Sendable {
         var queue: DispatchQueue?
         var onUpdate: (@Sendable (NetworkPathSnapshot) -> Void)?
         var cancelled = false
+        var deliveredCount = 0
     }
 
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     var isCancelled: Bool {
         lock.withLock { $0.cancelled }
+    }
+
+    var deliveredCount: Int {
+        lock.withLock { $0.deliveredCount }
     }
 
     func start(queue: DispatchQueue, onUpdate: @escaping @Sendable (NetworkPathSnapshot) -> Void) {
@@ -368,25 +373,40 @@ private final class FakePathMonitor: PathMonitoring, @unchecked Sendable {
         }
     }
 
-    func emit(_ snapshot: NetworkPathSnapshot) {
+    func emit(_ snapshot: NetworkPathSnapshot, evenIfCancelled: Bool = false) {
         let target = lock.withLock { state -> (DispatchQueue, @Sendable (NetworkPathSnapshot) -> Void)? in
-            guard !state.cancelled, let queue = state.queue, let onUpdate = state.onUpdate else {
+            guard (evenIfCancelled || !state.cancelled), let queue = state.queue, let onUpdate = state.onUpdate else {
                 return nil
             }
             return (queue, onUpdate)
         }
-        target?.0.async {
+        target?.0.async { [lock] in
             target?.1(snapshot)
+            lock.withLock { $0.deliveredCount += 1 }
         }
     }
 
     func cancel() {
         lock.withLock { state in
             state.cancelled = true
-            state.onUpdate = nil
-            state.queue = nil
         }
     }
+}
+
+private func waitUntilCondition(
+    timeout: Duration = .seconds(5),
+    pollInterval: Duration = .milliseconds(10),
+    condition: @Sendable () -> Bool
+) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while clock.now < deadline {
+        if condition() {
+            return true
+        }
+        try? await Task.sleep(for: pollInterval)
+    }
+    return condition()
 }
 
 // MARK: - Suite
@@ -819,7 +839,7 @@ struct MacServicesTests {
         let receivedEvents = OSAllocatedUnfairLock<[NetworkChangeReason]>(initialState: [])
 
         let monitor = NetworkEventMonitor(
-            debounceInterval: .milliseconds(40),
+            debounceInterval: .milliseconds(120),
             pathMonitorFactory: {
                 let fake = FakePathMonitor()
                 activeMonitors.withLock { $0.append(fake) }
@@ -843,30 +863,32 @@ struct MacServicesTests {
             supportsIPv6: false
         )
         firstFake.emit(baseline)
-        try await Task.sleep(for: .milliseconds(90))
+        #expect(await waitUntilCondition { firstFake.deliveredCount >= 1 })
+        try await Task.sleep(for: .milliseconds(160))
         #expect(receivedEvents.withLock { $0.isEmpty })
 
         // 2. Duplicate baseline update must NOT emit an event.
         firstFake.emit(baseline)
-        try await Task.sleep(for: .milliseconds(90))
+        #expect(await waitUntilCondition { firstFake.deliveredCount >= 2 })
+        try await Task.sleep(for: .milliseconds(160))
         #expect(receivedEvents.withLock { $0.isEmpty })
 
         // 3. Burst of 3 rapid path changes coalesces into a single .pathChanged.
         firstFake.emit(NetworkPathSnapshot(status: .unsatisfied, nonUtunInterfaces: [], nonUtunGateways: [], supportsIPv4: false, supportsIPv6: false))
-        try await Task.sleep(for: .milliseconds(10))
         firstFake.emit(NetworkPathSnapshot(status: .satisfied, nonUtunInterfaces: ["wiredEthernet:en5"], nonUtunGateways: ["v4:10.0.0.1"], supportsIPv4: true, supportsIPv6: false))
-        try await Task.sleep(for: .milliseconds(10))
         firstFake.emit(NetworkPathSnapshot(status: .satisfied, nonUtunInterfaces: ["wiredEthernet:en5"], nonUtunGateways: ["v4:10.0.0.1"], supportsIPv4: true, supportsIPv6: true))
 
-        try await Task.sleep(for: .milliseconds(110))
+        #expect(await waitUntilCondition { receivedEvents.withLock { $0.count } >= 1 })
+        try await Task.sleep(for: .milliseconds(150))
         #expect(receivedEvents.withLock { $0 } == [.pathChanged])
 
         // 4. Path change followed rapidly by wake notification coalesces into .wake.
         firstFake.emit(NetworkPathSnapshot(status: .satisfied, nonUtunInterfaces: ["wifi:en0"], nonUtunGateways: ["v4:192.168.1.1"], supportsIPv4: true, supportsIPv6: false))
-        try await Task.sleep(for: .milliseconds(10))
+        #expect(await waitUntilCondition { firstFake.deliveredCount >= 6 })
         notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
 
-        try await Task.sleep(for: .milliseconds(110))
+        #expect(await waitUntilCondition { receivedEvents.withLock { $0.count } >= 2 })
+        try await Task.sleep(for: .milliseconds(150))
         #expect(receivedEvents.withLock { $0 } == [.pathChanged, .wake])
 
         // 5. stop() cancels pending timers, cancels monitor, and detaches wake observer.
@@ -874,21 +896,31 @@ struct MacServicesTests {
         monitor.stop()
         #expect(firstFake.isCancelled)
 
-        try await Task.sleep(for: .milliseconds(90))
+        try await Task.sleep(for: .milliseconds(160))
         #expect(receivedEvents.withLock { $0 } == [.pathChanged, .wake])
 
         // Posting wake while stopped does nothing.
         notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(70))
+        try await Task.sleep(for: .milliseconds(150))
         #expect(receivedEvents.withLock { $0 } == [.pathChanged, .wake])
 
-        // 6. Restarting creates a fresh PathMonitor and works again.
+        // 6. Restarting creates a fresh PathMonitor, ignores callbacks from evicted monitor, and works again.
         monitor.start { reason in
             receivedEvents.withLock { $0.append(reason) }
         }
         #expect(activeMonitors.withLock { $0.count } == 2)
+        let secondFake = try #require(activeMonitors.withLock { $0.last })
+        secondFake.emit(baseline)
+        #expect(await waitUntilCondition { secondFake.deliveredCount >= 1 })
+
+        // Stale callback arriving from evicted firstFake must be ignored by monitorID guard.
+        firstFake.emit(NetworkPathSnapshot(status: .unsatisfied, nonUtunInterfaces: [], nonUtunGateways: [], supportsIPv4: false, supportsIPv6: false), evenIfCancelled: true)
+        #expect(await waitUntilCondition { firstFake.deliveredCount >= 7 })
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(receivedEvents.withLock { $0 } == [.pathChanged, .wake])
+
         notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(100))
+        #expect(await waitUntilCondition { receivedEvents.withLock { $0.count } >= 3 })
         #expect(receivedEvents.withLock { $0 } == [.pathChanged, .wake, .wake])
 
         monitor.stop()
@@ -1022,14 +1054,15 @@ struct MacServicesTests {
 
         // Exactly one NotificationCenter observer must remain active -> 1 wake notification yields 1 event.
         notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(90))
+        #expect(await waitUntilCondition { wakeEvents.withLock { $0 } >= 1 })
+        try await Task.sleep(for: .milliseconds(80))
         #expect(wakeEvents.withLock { $0 } == 1)
 
         monitor.stop()
         #expect(monitors.allSatisfy { $0.isCancelled })
 
         notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(70))
+        try await Task.sleep(for: .milliseconds(80))
         #expect(wakeEvents.withLock { $0 } == 1)
     }
 }

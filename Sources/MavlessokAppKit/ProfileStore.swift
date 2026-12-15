@@ -98,9 +98,9 @@ public final class ProfileStore: @unchecked Sendable {
     public var selectedProfile: ProfileItem? {
         stateLock.withLock { state in
             guard let selectedID = state.selectedProfileID else {
-                return state.profiles.first
+                return nil
             }
-            return state.profiles.first { $0.id == selectedID } ?? state.profiles.first
+            return state.profiles.first { $0.id == selectedID }
         }
     }
 
@@ -139,7 +139,7 @@ public final class ProfileStore: @unchecked Sendable {
                 decoded = try JSONDecoder().decode(ProfilesMetadataFile.self, from: rawData)
             } catch {
                 let backupURL = metadataURL.appendingPathExtension("bak")
-                try? Self.writeAtomically(rawData, to: backupURL)
+                try? AtomicFileWriter.writeAtomically(rawData, to: backupURL, permissions: 0o600)
                 let issue = ProfileLoadIssue.metadataCorrupted(error.localizedDescription)
                 stateLock.withLock {
                     $0 = State(profiles: [], selectedProfileID: nil, loadIssues: [issue], secretErrors: [:])
@@ -369,60 +369,6 @@ public final class ProfileStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(metadata)
-        try writeAtomically(data, to: metadataURL)
-    }
-
-    private static func writeAtomically(_ data: Data, to destinationURL: URL) throws {
-        let directoryURL = destinationURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-
-        let tempURL = directoryURL.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
-        var isClosed = false
-        var renamed = false
-        defer {
-            if !isClosed {
-                _ = Darwin.close(fd)
-            }
-            if !renamed {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        try data.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            var totalWritten = 0
-            while totalWritten < rawBuffer.count {
-                let remaining = rawBuffer.count - totalWritten
-                let written = Darwin.write(fd, baseAddress.advanced(by: totalWritten), remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                if written == 0 {
-                    throw POSIXError(.EIO)
-                }
-                totalWritten += written
-            }
-        }
-
-        if Darwin.fsync(fd) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        _ = Darwin.fcntl(fd, F_FULLFSYNC)
-
-        isClosed = true
-        if Darwin.close(fd) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-
-        if Darwin.rename(tempURL.path, destinationURL.path) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        renamed = true
+        try AtomicFileWriter.writeAtomically(data, to: metadataURL, permissions: 0o600)
     }
 }

@@ -18,7 +18,7 @@ public protocol SystemCommandRunning: Sendable {
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String)
 }
 
-/// Live `SystemCommandRunning` implementation backed by `Foundation.Process`,
+/// Live `SystemCommandRunning` implementation backed by `ProcessCommandRunner`,
 /// draining stdout/stderr concurrently and terminating stalled subprocesses cleanly.
 public struct ProcessSystemCommandRunner: SystemCommandRunning, Sendable {
     public init() {}
@@ -29,208 +29,18 @@ public struct ProcessSystemCommandRunner: SystemCommandRunning, Sendable {
         timeout: Duration
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         try Task.checkCancellation()
-        guard executable.hasPrefix("/") else {
-            throw POSIXError(.EINVAL)
-        }
-        let runner = ProcessRunner(executable: executable, arguments: arguments)
-        return try await runner.execute(timeout: timeout)
-    }
-
-    private final class ProcessRunner: @unchecked Sendable {
-        private struct State: Sendable {
-            var stdoutData = Data()
-            var stderrData = Data()
-            var exitCode: Int32 = -1
-            var processExited = false
-            var didComplete = false
-            var timedOut = false
-            var cancelled = false
-            var continuation: CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>?
-            var timeoutTask: Task<Void, Never>?
-            var killTask: Task<Void, Never>?
-        }
-
-        private let executable: String
-        private let arguments: [String]
-        private let process = Process()
-        private let stdoutPipe = Pipe()
-        private let stderrPipe = Pipe()
-        private let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
-
-        init(executable: String, arguments: [String]) {
-            self.executable = executable
-            self.arguments = arguments
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-        }
-
-        func execute(timeout: Duration) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
-            do {
-                try process.run()
-            } catch {
-                try? stdoutPipe.fileHandleForReading.close()
-                try? stdoutPipe.fileHandleForWriting.close()
-                try? stderrPipe.fileHandleForReading.close()
-                try? stderrPipe.fileHandleForWriting.close()
+        do {
+            let output = try await ProcessCommandRunner.run(executable, arguments: arguments, timeout: timeout)
+            return (exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr)
+        } catch let error as ProcessCommandError {
+            switch error {
+            case .invalidExecutablePath:
+                throw POSIXError(.EINVAL)
+            case .timedOut:
+                throw POSIXError(.ETIMEDOUT)
+            case .launchFailed:
                 throw error
             }
-
-            let ioQueue = DispatchQueue.global(qos: .userInitiated)
-            let group = DispatchGroup()
-
-            group.enter()
-            ioQueue.async { [stdoutPipe, stateLock] in
-                let data = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? stdoutPipe.fileHandleForReading.close()
-                stateLock.withLock { $0.stdoutData = data }
-                group.leave()
-            }
-
-            group.enter()
-            ioQueue.async { [stderrPipe, stateLock] in
-                let data = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
-                try? stderrPipe.fileHandleForReading.close()
-                stateLock.withLock { $0.stderrData = data }
-                group.leave()
-            }
-
-            group.enter()
-            ioQueue.async { [process, stateLock] in
-                process.waitUntilExit()
-                let status = process.terminationStatus
-                let pendingKill = stateLock.withLock { state -> Task<Void, Never>? in
-                    state.exitCode = status
-                    state.processExited = true
-                    let killTask = state.killTask
-                    state.killTask = nil
-                    return killTask
-                }
-                pendingKill?.cancel()
-                group.leave()
-            }
-
-            group.notify(queue: ioQueue) { [weak self] in
-                self?.finishExecution()
-            }
-
-            let timeoutTask = Task.detached { [weak self] in
-                try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                self?.terminateProcess(timedOut: true)
-            }
-
-            let shouldCancelTimeoutImmediately = stateLock.withLock { state -> Bool in
-                if state.processExited || state.didComplete {
-                    return true
-                }
-                state.timeoutTask = timeoutTask
-                return false
-            }
-            if shouldCancelTimeoutImmediately {
-                timeoutTask.cancel()
-            }
-
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let immediate = stateLock.withLock { state -> Result<(exitCode: Int32, stdout: String, stderr: String), Error>? in
-                        if state.didComplete {
-                            return Self.buildResult(from: state)
-                        }
-                        state.continuation = continuation
-                        return nil
-                    }
-                    if let immediate {
-                        continuation.resume(with: immediate)
-                    }
-                }
-            } onCancel: { [weak self] in
-                self?.terminateProcess(timedOut: false)
-            }
-        }
-
-        private func finishExecution() {
-            let payload = stateLock.withLock { state -> (
-                continuation: CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>?,
-                result: Result<(exitCode: Int32, stdout: String, stderr: String), Error>,
-                timeoutTask: Task<Void, Never>?,
-                killTask: Task<Void, Never>?
-            )? in
-                guard !state.didComplete else { return nil }
-                state.didComplete = true
-                let timeoutTask = state.timeoutTask
-                state.timeoutTask = nil
-                let killTask = state.killTask
-                state.killTask = nil
-                let continuation = state.continuation
-                state.continuation = nil
-                return (continuation, Self.buildResult(from: state), timeoutTask, killTask)
-            }
-
-            guard let payload else { return }
-            payload.timeoutTask?.cancel()
-            payload.killTask?.cancel()
-            payload.continuation?.resume(with: payload.result)
-        }
-
-        private func terminateProcess(timedOut: Bool) {
-            let shouldSignal = stateLock.withLock { state -> Bool in
-                if state.processExited || state.didComplete {
-                    return false
-                }
-                if timedOut {
-                    state.timedOut = true
-                } else {
-                    state.cancelled = true
-                }
-                return true
-            }
-            guard shouldSignal else { return }
-
-            process.terminate()
-
-            let killTask = Task.detached { [weak self] in
-                try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled else { return }
-                self?.forceKillIfRunning()
-            }
-            let installed = stateLock.withLock { state -> Bool in
-                if state.processExited || state.didComplete {
-                    return false
-                }
-                state.killTask?.cancel()
-                state.killTask = killTask
-                return true
-            }
-            if !installed {
-                killTask.cancel()
-            }
-        }
-
-        private func forceKillIfRunning() {
-            stateLock.withLock { state in
-                guard !state.processExited, !state.didComplete else { return }
-                let pid = process.processIdentifier
-                if pid > 0 {
-                    _ = Darwin.kill(pid, SIGKILL)
-                }
-            }
-        }
-
-        private static func buildResult(
-            from state: State
-        ) -> Result<(exitCode: Int32, stdout: String, stderr: String), Error> {
-            if state.cancelled {
-                return .failure(CancellationError())
-            }
-            if state.timedOut {
-                return .failure(POSIXError(.ETIMEDOUT))
-            }
-            let stdout = String(decoding: state.stdoutData, as: UTF8.self)
-            let stderr = String(decoding: state.stderrData, as: UTF8.self)
-            return .success((state.exitCode, stdout, stderr))
         }
     }
 }
