@@ -212,6 +212,8 @@ public final class MonitorViewModel {
 
         if sessionChanged || enteredDisconnected {
             resetSessionData(sessionID: status.sessionID)
+        } else if status.phase == .disconnected {
+            isHelperReachable = true
         }
     }
 
@@ -429,6 +431,7 @@ public final class MonitorViewModel {
         groupedItems.removeAll()
         observedProcesses.removeAll()
         selectedProcessFilter = nil
+        isHelperReachable = true
     }
 
     private func refreshRegularProcessesIfNeeded() async {

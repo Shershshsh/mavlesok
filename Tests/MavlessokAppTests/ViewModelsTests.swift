@@ -64,15 +64,23 @@ private final class MockHelperController: HelperControlling, @unchecked Sendable
         var connectCalls: [ConnectCall] = []
         var refreshCalls: [RefreshCall] = []
         var disconnectCount = 0
+        var disconnectSocketCount = 0
+        var eventLog: [String] = []
         var resetNetworkCount = 0
         var fetchConnectionsCount = 0
         var networkNotifications: [NetworkChangeReason] = []
         var debugLoggingCalls: [Bool] = []
+        var connectHandler: (@Sendable (ConnectCall, SessionStatus) async throws -> IPCCommandResult)?
         var refreshHandler: (@Sendable (RoutingRules, String, SessionStatus) -> IPCCommandResult)?
         var pushContinuations: [UUID: AsyncStream<HelperPushEvent>.Continuation] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let externalEventRecorder: OSAllocatedUnfairLock<[String]>?
+
+    init(eventRecorder: OSAllocatedUnfairLock<[String]>? = nil) {
+        self.externalEventRecorder = eventRecorder
+    }
 
     var statusStream: AsyncStream<HelperPushEvent> {
         let id = UUID()
@@ -116,6 +124,10 @@ private final class MockHelperController: HelperControlling, @unchecked Sendable
         lock.withLock { $0.refreshHandler = handler }
     }
 
+    func setConnectHandler(_ handler: (@Sendable (ConnectCall, SessionStatus) async throws -> IPCCommandResult)?) {
+        lock.withLock { $0.connectHandler = handler }
+    }
+
     func emitPush(_ event: HelperPushEvent) {
         let continuations = lock.withLock { state -> [AsyncStream<HelperPushEvent>.Continuation] in
             if case .sessionStatus(let status) = event {
@@ -142,25 +154,39 @@ private final class MockHelperController: HelperControlling, @unchecked Sendable
     var connectCalls: [ConnectCall] { lock.withLock { $0.connectCalls } }
     var refreshCalls: [RefreshCall] { lock.withLock { $0.refreshCalls } }
     var disconnectCount: Int { lock.withLock { $0.disconnectCount } }
+    var disconnectSocketCount: Int { lock.withLock { $0.disconnectSocketCount } }
+    var eventLog: [String] { lock.withLock { $0.eventLog } }
     var resetNetworkCount: Int { lock.withLock { $0.resetNetworkCount } }
     var fetchConnectionsCount: Int { lock.withLock { $0.fetchConnectionsCount } }
     var networkNotifications: [NetworkChangeReason] { lock.withLock { $0.networkNotifications } }
     var debugLoggingCalls: [Bool] { lock.withLock { $0.debugLoggingCalls } }
 
+    private func recordEvent(_ name: String) {
+        lock.withLock { $0.eventLog.append(name) }
+        externalEventRecorder?.withLock { $0.append(name) }
+    }
+
     func connectSocket() async throws {
         lock.withLock { $0.connected = true }
+        recordEvent("connectSocket")
     }
 
     func disconnectSocket() async {
-        lock.withLock { $0.connected = false }
+        lock.withLock {
+            $0.connected = false
+            $0.disconnectSocketCount += 1
+        }
+        recordEvent("disconnectSocket")
     }
 
     func reconnect() async throws {
         lock.withLock { $0.connected = true }
+        recordEvent("reconnect")
     }
 
     func hello(appVersion: String) async throws -> HelloReply {
-        lock.withLock { state in
+        recordEvent("hello")
+        return lock.withLock { state in
             if !state.helloReplies.isEmpty {
                 return state.helloReplies.removeFirst()
             }
@@ -184,8 +210,17 @@ private final class MockHelperController: HelperControlling, @unchecked Sendable
         dataDir: String,
         replace: Bool
     ) async throws -> IPCCommandResult {
+        let call = ConnectCall(url: url, rules: rules, dataDir: dataDir, replace: replace)
+        let (handler, statusSnapshot) = lock.withLock { state -> ((@Sendable (ConnectCall, SessionStatus) async throws -> IPCCommandResult)?, SessionStatus) in
+            state.connectCalls.append(call)
+            return (state.connectHandler, state.currentStatus)
+        }
+        if let handler {
+            let result = try await handler(call, statusSnapshot)
+            lock.withLock { $0.currentStatus = result.status }
+            return result
+        }
         let status = lock.withLock { state -> SessionStatus in
-            state.connectCalls.append(ConnectCall(url: url, rules: rules, dataDir: dataDir, replace: replace))
             let nextRevision = state.currentStatus.revision + 1
             let nextSessionID = state.currentStatus.sessionID + 1
             let next = SessionStatus(
@@ -466,9 +501,11 @@ private final class MockHelperInstallerService: HelperInstalling, @unchecked Sen
     }
 
     private let lock: OSAllocatedUnfairLock<State>
+    private let externalEventRecorder: OSAllocatedUnfairLock<[String]>?
 
-    init(installed: Bool) {
+    init(installed: Bool, eventRecorder: OSAllocatedUnfairLock<[String]>? = nil) {
         self.lock = OSAllocatedUnfairLock(initialState: State(installed: installed))
+        self.externalEventRecorder = eventRecorder
     }
 
     var installCalls: Int { lock.withLock { $0.installCalls } }
@@ -483,6 +520,7 @@ private final class MockHelperInstallerService: HelperInstalling, @unchecked Sen
     }
 
     func install() async throws {
+        externalEventRecorder?.withLock { $0.append("install") }
         let err = lock.withLock { state -> Error? in
             state.installCalls += 1
             return state.installError
@@ -492,6 +530,7 @@ private final class MockHelperInstallerService: HelperInstalling, @unchecked Sen
     }
 
     func uninstall() async throws {
+        externalEventRecorder?.withLock { $0.append("uninstall") }
         let err = lock.withLock { state -> Error? in
             state.uninstallCalls += 1
             return state.uninstallError
@@ -1330,6 +1369,250 @@ struct ViewModelsTests {
         #expect(!appVM.debugLoggingEnabled)
         #expect(!FileManager.default.fileExists(atPath: markerURL.path))
         #expect(helper.debugLoggingCalls == [true, false])
+    }
+
+    @Test("Round 1: Rule undo clears pendingRules, Xray skips .srs pending_rules refresh, and failed refresh does not log success")
+    func round1PendingRulesCleanupAndXrayGating() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Part A: Undo after adding missing required geosite clears hasPendingRules and suppresses extra refresh even when optional tags download
+        let helper = MockHelperController()
+        let ruleSetSync = MockRuleSetSync(readyTags: []) // ads optional tag + netflix required tag both missing
+        let netflixGate = AsyncGate()
+
+        ruleSetSync.setDownloadHandler { tags, dataDir, _ in
+            if tags.contains("geosite-netflix") {
+                await netflixGate.wait()
+            }
+            for tag in tags {
+                ruleSetSync.markReady(tag)
+            }
+            let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+            return Dictionary(uniqueKeysWithValues: tags.map { ($0, .success(geoDir.appendingPathComponent("\($0).srs"))) })
+        }
+
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            ruleSetSync: ruleSetSync
+        )
+        _ = try appVM.addProfile(name: "SingBox", url: Self.sampleVLESSURL)
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        for _ in 0..<40 where ruleSetSync.downloadCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Force ads optional tag stale/missing again so undo still triggers optional download path
+        let ruleSetSync2 = MockRuleSetSync(readyTags: [])
+        let optionalGate = AsyncGate()
+        ruleSetSync2.setDownloadHandler { tags, dataDir, _ in
+            if tags.contains("geosite-netflix") {
+                await netflixGate.wait()
+            } else {
+                await optionalGate.wait()
+            }
+            for tag in tags {
+                ruleSetSync2.markReady(tag)
+            }
+            let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+            return Dictionary(uniqueKeysWithValues: tags.map { ($0, .success(geoDir.appendingPathComponent("\($0).srs"))) })
+        }
+        let appVMUndo = makeAppViewModel(root: root.appendingPathComponent("undo"), helper: helper, ruleSetSync: ruleSetSync2)
+        _ = try appVMUndo.addProfile(name: "SingBox", url: Self.sampleVLESSURL)
+        await appVMUndo.start()
+        defer { appVMUndo.stop() }
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 3, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        let baselineRefreshCount = helper.refreshCalls.count
+        _ = appVMUndo.routingViewModel.addGeoRule("geosite:netflix")
+        for _ in 0..<40 where !appVMUndo.hasPendingRules {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(appVMUndo.hasPendingRules)
+        #expect(helper.refreshCalls.count == baselineRefreshCount + 1)
+
+        // Undo removes geosite:netflix before its download finishes -> hasPendingRules clears and no third refresh triggers after optional download completes
+        #expect(appVMUndo.routingViewModel.undo())
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!appVMUndo.hasPendingRules)
+        #expect(helper.refreshCalls.count == baselineRefreshCount + 2)
+        optionalGate.open()
+        netflixGate.open()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!appVMUndo.hasPendingRules)
+        #expect(helper.refreshCalls.count == baselineRefreshCount + 2)
+
+        // Part B: Failed post-download refreshSession (ok: false) must NOT log success message
+        let failHelper = MockHelperController()
+        let failSync = MockRuleSetSync(readyTags: [RuleSetManager.adsRuleSetTag])
+        failHelper.setRefreshHandler { rules, _, status in
+            if rules.geoRules.contains("geosite:hulu") && failSync.downloadCalls.isEmpty {
+                return IPCCommandResult(ok: true, status: status, message: "Новые правила ожидают списки: geosite-hulu")
+            }
+            return IPCCommandResult(ok: false, status: status, message: "Apply failed in helper")
+        }
+        let failVM = makeAppViewModel(root: root.appendingPathComponent("fail-refresh"), helper: failHelper, ruleSetSync: failSync)
+        _ = try failVM.addProfile(name: "SingBox", url: Self.sampleVLESSURL)
+        await failVM.start()
+        defer { failVM.stop(); failHelper.finishStreams() }
+        failHelper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        _ = failVM.routingViewModel.addGeoRule("geosite:hulu")
+        for _ in 0..<40 where failHelper.refreshCalls.count < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(!failVM.logs.contains { $0.level == .success && $0.message.contains("отложенные правила применены") })
+        #expect(failVM.logs.contains { $0.level == .error && $0.message == "Apply failed in helper" })
+
+        // Part C: Active Xray Reality profile never sets hasPendingRules or fires second .srs refreshSession
+        let xrayURL = "vless://11111111-1111-1111-1111-111111111111@xray.example.com:443?security=reality&pbk=testpublickey&sni=example.com#Xray"
+        let xrayHelper = MockHelperController()
+        let xraySync = MockRuleSetSync(readyTags: [RuleSetManager.adsRuleSetTag])
+        let xrayVM = makeAppViewModel(root: root.appendingPathComponent("xray"), helper: xrayHelper, ruleSetSync: xraySync)
+        _ = try xrayVM.addProfile(name: "Xray", url: xrayURL)
+        await xrayVM.start()
+        defer { xrayVM.stop(); xrayHelper.finishStreams() }
+        xrayHelper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        _ = xrayVM.routingViewModel.addGeoRule("geosite:netflix")
+        for _ in 0..<40 where xraySync.downloadCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!xrayVM.hasPendingRules)
+        #expect(xrayHelper.refreshCalls.count == 1)
+    }
+
+    @Test("Round 1: installHelper disconnects active helper socket before running installer")
+    func round1InstallHelperDisconnectsSocketFirst() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let timeline = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let helper = MockHelperController(eventRecorder: timeline)
+        let installer = MockHelperInstallerService(installed: true, eventRecorder: timeline)
+        helper.setHelloReplies([
+            HelloReply(
+                helperVersion: "0.9.0",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: .initial
+            ),
+            HelloReply(
+                helperVersion: "1.2.9",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: .initial
+            )
+        ])
+
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            helperInstaller: installer,
+            appVersion: "1.2.9"
+        )
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+        timeline.withLock { $0.removeAll() }
+
+        await appVM.installHelper()
+        let events = timeline.withLock { $0 }
+        #expect(events == ["disconnectSocket", "install", "connectSocket", "hello"])
+        #expect(helper.disconnectSocketCount == 1)
+        #expect(appVM.helperVersion == "1.2.9")
+        #expect(!appVM.needsHelperUpdate)
+    }
+
+    @Test("Round 1: replaceSession sets isActionInFlight and blocks overlapping replace while disconnect remains unblocked")
+    func round1ReplaceSessionInFlightGuard() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        let replaceStarted = AsyncGate()
+        let replaceRelease = AsyncGate()
+
+        helper.setConnectHandler { call, current in
+            if call.replace {
+                replaceStarted.open()
+                await replaceRelease.wait()
+            }
+            return IPCCommandResult(
+                ok: true,
+                status: SessionStatus(
+                    sessionID: current.sessionID + 1,
+                    revision: current.revision + 1,
+                    phase: .starting,
+                    stage: .configuration
+                ),
+                message: nil
+            )
+        }
+
+        let appVM = makeAppViewModel(root: root, helper: helper)
+        let p1 = try appVM.addProfile(name: "One", url: Self.sampleVLESSURL)
+        let p2 = try appVM.addProfile(name: "Two", url: Self.sampleHy2URL)
+        let p3 = try appVM.addProfile(name: "Three", url: Self.sampleVLESSURL)
+        #expect(appVM.selectedProfileID == p1.id)
+
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(25))
+
+        let switchTask = Task { @MainActor in
+            await appVM.selectProfile(id: p2.id)
+        }
+        await replaceStarted.wait()
+
+        #expect(appVM.isActionInFlight)
+        #expect(appVM.isProfilePickerDisabled)
+        #expect(appVM.selectedProfileID == p2.id)
+
+        // Concurrent selectProfile while replace is in flight must not start a second replace call
+        await appVM.selectProfile(id: p3.id)
+        #expect(helper.connectCalls.count == 1)
+        #expect(appVM.selectedProfileID == p2.id)
+
+        // Disconnect remains unblocked even while replace is in flight
+        await appVM.disconnect()
+        #expect(helper.disconnectCount == 1)
+        #expect(appVM.phase == .disconnected)
+
+        replaceRelease.open()
+        await switchTask.value
+        #expect(!appVM.isActionInFlight)
+        #expect(!appVM.isProfilePickerDisabled)
+        #expect(helper.connectCalls.count == 1)
+        #expect(appVM.phase == .disconnected)
+    }
+
+    @Test("Round 1: MonitorViewModel resets isHelperReachable on disconnect so banner shows waiting message")
+    func round1MonitorHelperReachableResetsOnDisconnect() async {
+        let helper = MockHelperController()
+        helper.setFetchConnectionsError(MockViewModelError.helperUnavailable)
+
+        let monitor = MonitorViewModel(helperClient: helper)
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 1, phase: .ready, stage: .verifiedDNS))
+        await monitor.pollOnce()
+
+        #expect(!monitor.isHelperReachable)
+        #expect(monitor.bannerMessage == "Связь с контроллером потеряна. Показаны последние полученные данные.")
+
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .disconnected, stage: .idle))
+        #expect(monitor.isHelperReachable)
+        #expect(!monitor.isSessionActive)
+        #expect(monitor.bannerMessage == "Монитор ждёт активную сессию.")
     }
 
     // MARK: - Helper Factory

@@ -251,6 +251,7 @@ public final class AppViewModel {
     @ObservationIgnored private var pingGeneration: UInt64 = 0
     @ObservationIgnored private var ruleSetSyncGeneration: UInt64 = 0
     @ObservationIgnored private var rulesRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var sessionCommandGeneration: UInt64 = 0
     @ObservationIgnored private var pendingRequiredTags: Set<String> = []
     @ObservationIgnored private var lastReadySessionID: UInt64?
 
@@ -604,6 +605,8 @@ public final class AppViewModel {
         if phase != .disconnected && phase != .failed {
             await disconnect()
         }
+        await helperClient.disconnectSocket()
+        isHelperConnected = false
 
         do {
             try await helperInstaller.install()
@@ -613,9 +616,19 @@ public final class AppViewModel {
             await connectAndSyncHello()
         } catch HelperInstallerError.userCancelled {
             appendLog(level: .info, message: "Установка системного помощника отменена пользователем.")
+            refreshHelperInstallStatus()
+            if isHelperInstalled {
+                resetStatusRevisionTracking()
+                await connectAndSyncHello()
+            }
         } catch {
             helperInstallError = error.localizedDescription
             appendLog(level: .error, message: "Ошибка установки помощника: \(error.localizedDescription)")
+            refreshHelperInstallStatus()
+            if isHelperInstalled {
+                resetStatusRevisionTracking()
+                await connectAndSyncHello()
+            }
         }
     }
 
@@ -629,6 +642,7 @@ public final class AppViewModel {
             await disconnect()
         }
         await helperClient.disconnectSocket()
+        isHelperConnected = false
 
         do {
             try await helperInstaller.uninstall()
@@ -642,7 +656,11 @@ public final class AppViewModel {
             appendLog(level: .info, message: "Системный помощник удалён.")
         } catch HelperInstallerError.userCancelled {
             appendLog(level: .info, message: "Удаление системного помощника отменено пользователем.")
-            await connectAndSyncHello()
+            refreshHelperInstallStatus()
+            if isHelperInstalled {
+                resetStatusRevisionTracking()
+                await connectAndSyncHello()
+            }
         } catch {
             helperInstallError = error.localizedDescription
             appendLog(level: .error, message: "Ошибка удаления помощника: \(error.localizedDescription)")
@@ -706,6 +724,7 @@ public final class AppViewModel {
     }
 
     public func selectProfile(id: UUID?) async {
+        guard !isProfilePickerDisabled else { return }
         let previousID = selectedProfileID
         do {
             try profileStore.selectProfile(id: id)
@@ -748,6 +767,8 @@ public final class AppViewModel {
         }
 
         isActionInFlight = true
+        sessionCommandGeneration &+= 1
+        let commandGen = sessionCommandGeneration
         defer { isActionInFlight = false }
 
         invalidateConnectionMetrics(clearValues: true)
@@ -757,6 +778,8 @@ public final class AppViewModel {
             await connectAndSyncHello()
         }
 
+        guard sessionCommandGeneration == commandGen else { return }
+
         do {
             let result = try await helperClient.connectSession(
                 url: profile.url,
@@ -764,18 +787,21 @@ public final class AppViewModel {
                 dataDir: dataDirectoryURL.path,
                 replace: false
             )
+            guard sessionCommandGeneration == commandGen else { return }
             applySessionStatus(result.status)
             if !result.ok, let message = result.message, !message.isEmpty {
                 appendLog(level: .error, message: message)
                 scheduleRuleSetSync(for: routingViewModel.rules, triggerRefreshOnRequiredReady: false)
             }
         } catch {
+            guard sessionCommandGeneration == commandGen else { return }
             appendLog(level: .error, message: "Ошибка запуска сессии: \(error.localizedDescription)")
         }
     }
 
     public func disconnect() async {
-        // Never gate disconnect behind connect's in-flight state so user cancel or Cmd+Q interrupts `starting`.
+        // Never gate disconnect behind connect/replace in-flight state so user cancel or Cmd+Q interrupts `starting`.
+        sessionCommandGeneration &+= 1
         invalidateConnectionMetrics(clearValues: true)
         hasPendingRules = false
         pendingRequiredTags.removeAll()
@@ -792,6 +818,7 @@ public final class AppViewModel {
     }
 
     public func resetNetwork() async {
+        sessionCommandGeneration &+= 1
         invalidateConnectionMetrics(clearValues: true)
         hasPendingRules = false
         pendingRequiredTags.removeAll()
@@ -1025,12 +1052,28 @@ public final class AppViewModel {
         taskRegistry.setConnectionStateListener(task)
     }
 
+    private var isActiveProfileXray: Bool {
+        guard let url = selectedProfile?.url,
+              !url.isEmpty,
+              let parsed = try? ProfileParser.parse(url)
+        else {
+            return false
+        }
+        return parsed.core == .xray
+    }
+
     private func replaceSession(with profile: ProfileItem) async {
+        guard !isActionInFlight else { return }
         guard !profile.url.isEmpty else {
             let reason = secretError(for: profile.id) ?? "Ссылка профиля недоступна в Keychain."
             appendLog(level: .error, message: reason)
             return
         }
+
+        isActionInFlight = true
+        sessionCommandGeneration &+= 1
+        let commandGen = sessionCommandGeneration
+        defer { isActionInFlight = false }
 
         invalidateConnectionMetrics(clearValues: true)
         ensureRussiaPackBaseIfPossible()
@@ -1042,6 +1085,7 @@ public final class AppViewModel {
                 dataDir: dataDirectoryURL.path,
                 replace: true
             )
+            guard sessionCommandGeneration == commandGen else { return }
             applySessionStatus(result.status)
             if !result.ok, let message = result.message, !message.isEmpty {
                 appendLog(level: .error, message: message)
@@ -1049,6 +1093,7 @@ public final class AppViewModel {
                 appendLog(level: .info, message: "Переключение на профиль «\(profile.name)».")
             }
         } catch {
+            guard sessionCommandGeneration == commandGen else { return }
             appendLog(level: .error, message: "Ошибка переключения профиля: \(error.localizedDescription)")
         }
     }
@@ -1076,7 +1121,9 @@ public final class AppViewModel {
                 self.applySessionStatus(result.status)
                 if let message = result.message, !message.isEmpty {
                     if message.contains("ожидают списки") {
-                        self.hasPendingRules = true
+                        if !self.isActiveProfileXray {
+                            self.hasPendingRules = true
+                        }
                         self.appendLog(level: .warn, message: message)
                     } else if result.ok {
                         self.appendLog(level: .info, message: message)
@@ -1091,7 +1138,8 @@ public final class AppViewModel {
 
             guard !Task.isCancelled, self.rulesRefreshGeneration == refreshGen else { return }
             let stillOperational = self.phase == .ready || self.phase == .degraded || self.phase == .starting
-            self.scheduleRuleSetSync(for: newRules, triggerRefreshOnRequiredReady: stillOperational)
+            let shouldRefreshAfterSync = stillOperational && !self.isActiveProfileXray
+            self.scheduleRuleSetSync(for: newRules, triggerRefreshOnRequiredReady: shouldRefreshAfterSync)
         }
         taskRegistry.setRulesRefreshTask(task)
     }
@@ -1150,11 +1198,13 @@ public final class AppViewModel {
             let resolution = await sync.resolveRuleSets(rules: rules, dataDir: dataDir, now: currentNow)
             guard !Task.isCancelled, self.ruleSetSyncGeneration == generation else { return }
 
-            if !resolution.missingRequired.isEmpty {
-                self.pendingRequiredTags.formUnion(resolution.missingRequired)
-                if triggerRefreshOnRequiredReady {
-                    self.hasPendingRules = true
-                }
+            let canUsePendingRules = triggerRefreshOnRequiredReady && !self.isActiveProfileXray
+            if canUsePendingRules {
+                self.pendingRequiredTags = Set(resolution.missingRequired)
+                self.hasPendingRules = !resolution.missingRequired.isEmpty
+            } else {
+                self.pendingRequiredTags.removeAll()
+                self.hasPendingRules = false
             }
 
             var tagsToDownload: [String] = []
@@ -1192,7 +1242,7 @@ public final class AppViewModel {
             }
             let sessionActive = self.phase == .ready || self.phase == .degraded || self.phase == .starting
 
-            if sessionActive && (self.hasPendingRules || requiredSucceeded) {
+            if canUsePendingRules && sessionActive && !self.isActiveProfileXray && (self.hasPendingRules || requiredSucceeded) {
                 let latestRules = self.routingViewModel.rules
                 let postResolution = await sync.resolveRuleSets(
                     rules: latestRules,
@@ -1200,6 +1250,13 @@ public final class AppViewModel {
                     now: self.now()
                 )
                 guard !Task.isCancelled, self.ruleSetSyncGeneration == generation else { return }
+
+                let stillActive = self.phase == .ready || self.phase == .degraded || self.phase == .starting
+                guard stillActive, !self.isActiveProfileXray else {
+                    self.pendingRequiredTags.removeAll()
+                    self.hasPendingRules = false
+                    return
+                }
 
                 if postResolution.missingRequired.isEmpty {
                     self.pendingRequiredTags.removeAll()
@@ -1210,7 +1267,21 @@ public final class AppViewModel {
                             dataDir: dataDir.path
                         )
                         self.applySessionStatus(refreshResult.status)
-                        self.appendLog(level: .success, message: "Списки Geo загружены, отложенные правила применены.")
+                        if refreshResult.ok {
+                            if let message = refreshResult.message, !message.isEmpty {
+                                if message.contains("ожидают списки") {
+                                    self.hasPendingRules = true
+                                    self.appendLog(level: .warn, message: message)
+                                } else {
+                                    self.appendLog(level: .success, message: message)
+                                }
+                            } else {
+                                self.appendLog(level: .success, message: "Списки Geo загружены, отложенные правила применены.")
+                            }
+                        } else {
+                            let errorMessage = refreshResult.message ?? "Не удалось применить отложенные правила."
+                            self.appendLog(level: .error, message: errorMessage)
+                        }
                     } catch {
                         self.appendLog(
                             level: .error,
@@ -1218,6 +1289,7 @@ public final class AppViewModel {
                         )
                     }
                 } else {
+                    self.pendingRequiredTags = Set(postResolution.missingRequired)
                     self.hasPendingRules = false
                 }
             }
