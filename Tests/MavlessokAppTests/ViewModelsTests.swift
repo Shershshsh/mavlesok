@@ -1,0 +1,1415 @@
+import Foundation
+@testable import MavlessokAppKit
+import MavlessokCore
+import os
+import Testing
+
+// MARK: - Test Doubles
+
+private final class InMemorySecretStore: SecretStore, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<[UUID: String]>(initialState: [:])
+
+    func saveURL(_ url: String, for id: UUID) throws {
+        lock.withLock { $0[id] = url }
+    }
+
+    func loadURL(for id: UUID) throws -> String? {
+        lock.withLock { $0[id] }
+    }
+
+    func deleteURL(for id: UUID) throws {
+        _ = lock.withLock { $0.removeValue(forKey: id) }
+    }
+}
+
+private enum MockViewModelError: Error, LocalizedError, Equatable, Sendable {
+    case diskWriteFailed
+    case helperUnavailable
+    case diagnosticsUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .diskWriteFailed:
+            return "Simulated disk write failure"
+        case .helperUnavailable:
+            return "Simulated helper unavailable"
+        case .diagnosticsUnavailable:
+            return "Simulated diagnostics unavailable"
+        }
+    }
+}
+
+private final class MockHelperController: HelperControlling, @unchecked Sendable {
+    struct ConnectCall: Equatable, Sendable {
+        let url: String
+        let rules: RoutingRules
+        let dataDir: String
+        let replace: Bool
+    }
+
+    struct RefreshCall: Equatable, Sendable {
+        let rules: RoutingRules
+        let dataDir: String
+    }
+
+    private struct State: Sendable {
+        var connected = false
+        var helloReplies: [HelloReply] = []
+        var currentStatus: SessionStatus = .initial
+        var connectionsQueue: [[ConnectionSnapshot]] = []
+        var latestConnections: [ConnectionSnapshot] = []
+        var fetchConnectionsError: Error?
+        var diagnosticsExport = DiagnosticExport(appVersion: "1.2.9", events: [])
+        var diagnosticsError: Error?
+        var connectCalls: [ConnectCall] = []
+        var refreshCalls: [RefreshCall] = []
+        var disconnectCount = 0
+        var resetNetworkCount = 0
+        var fetchConnectionsCount = 0
+        var networkNotifications: [NetworkChangeReason] = []
+        var debugLoggingCalls: [Bool] = []
+        var refreshHandler: (@Sendable (RoutingRules, String, SessionStatus) -> IPCCommandResult)?
+        var pushContinuations: [UUID: AsyncStream<HelperPushEvent>.Continuation] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var statusStream: AsyncStream<HelperPushEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            lock.withLock { $0.pushContinuations[id] = continuation }
+            continuation.onTermination = { [weak self] _ in
+                _ = self?.lock.withLock { $0.pushContinuations.removeValue(forKey: id) }
+            }
+        }
+    }
+
+    func setHelloReplies(_ replies: [HelloReply]) {
+        lock.withLock { $0.helloReplies = replies }
+    }
+
+    func setCurrentStatus(_ status: SessionStatus) {
+        lock.withLock { $0.currentStatus = status }
+    }
+
+    func enqueueConnections(_ batches: [[ConnectionSnapshot]]) {
+        lock.withLock { $0.connectionsQueue.append(contentsOf: batches) }
+    }
+
+    func setLatestConnections(_ snapshots: [ConnectionSnapshot]) {
+        lock.withLock { $0.latestConnections = snapshots }
+    }
+
+    func setFetchConnectionsError(_ error: Error?) {
+        lock.withLock { $0.fetchConnectionsError = error }
+    }
+
+    func setDiagnosticsExport(_ export: DiagnosticExport) {
+        lock.withLock { $0.diagnosticsExport = export }
+    }
+
+    func setDiagnosticsError(_ error: Error?) {
+        lock.withLock { $0.diagnosticsError = error }
+    }
+
+    func setRefreshHandler(_ handler: (@Sendable (RoutingRules, String, SessionStatus) -> IPCCommandResult)?) {
+        lock.withLock { $0.refreshHandler = handler }
+    }
+
+    func emitPush(_ event: HelperPushEvent) {
+        let continuations = lock.withLock { state -> [AsyncStream<HelperPushEvent>.Continuation] in
+            if case .sessionStatus(let status) = event {
+                state.currentStatus = status
+            }
+            return Array(state.pushContinuations.values)
+        }
+        for continuation in continuations {
+            continuation.yield(event)
+        }
+    }
+
+    func finishStreams() {
+        let continuations = lock.withLock { state -> [AsyncStream<HelperPushEvent>.Continuation] in
+            let all = Array(state.pushContinuations.values)
+            state.pushContinuations.removeAll()
+            return all
+        }
+        for continuation in continuations {
+            continuation.finish()
+        }
+    }
+
+    var connectCalls: [ConnectCall] { lock.withLock { $0.connectCalls } }
+    var refreshCalls: [RefreshCall] { lock.withLock { $0.refreshCalls } }
+    var disconnectCount: Int { lock.withLock { $0.disconnectCount } }
+    var resetNetworkCount: Int { lock.withLock { $0.resetNetworkCount } }
+    var fetchConnectionsCount: Int { lock.withLock { $0.fetchConnectionsCount } }
+    var networkNotifications: [NetworkChangeReason] { lock.withLock { $0.networkNotifications } }
+    var debugLoggingCalls: [Bool] { lock.withLock { $0.debugLoggingCalls } }
+
+    func connectSocket() async throws {
+        lock.withLock { $0.connected = true }
+    }
+
+    func disconnectSocket() async {
+        lock.withLock { $0.connected = false }
+    }
+
+    func reconnect() async throws {
+        lock.withLock { $0.connected = true }
+    }
+
+    func hello(appVersion: String) async throws -> HelloReply {
+        lock.withLock { state in
+            if !state.helloReplies.isEmpty {
+                return state.helloReplies.removeFirst()
+            }
+            return HelloReply(
+                helperVersion: appVersion,
+                protocolVersion: IPCProtocolConstants.protocolVersion,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: state.currentStatus
+            )
+        }
+    }
+
+    func fetchStatus() async throws -> SessionStatus {
+        lock.withLock { $0.currentStatus }
+    }
+
+    @discardableResult
+    func connectSession(
+        url: String,
+        rules: RoutingRules,
+        dataDir: String,
+        replace: Bool
+    ) async throws -> IPCCommandResult {
+        let status = lock.withLock { state -> SessionStatus in
+            state.connectCalls.append(ConnectCall(url: url, rules: rules, dataDir: dataDir, replace: replace))
+            let nextRevision = state.currentStatus.revision + 1
+            let nextSessionID = state.currentStatus.sessionID + 1
+            let next = SessionStatus(
+                sessionID: nextSessionID,
+                revision: nextRevision,
+                phase: .starting,
+                stage: .configuration
+            )
+            state.currentStatus = next
+            return next
+        }
+        return IPCCommandResult(ok: true, status: status, message: nil)
+    }
+
+    @discardableResult
+    func refreshSession(rules: RoutingRules, dataDir: String) async throws -> IPCCommandResult {
+        let outcome = lock.withLock { state -> IPCCommandResult in
+            state.refreshCalls.append(RefreshCall(rules: rules, dataDir: dataDir))
+            if let handler = state.refreshHandler {
+                let result = handler(rules, dataDir, state.currentStatus)
+                state.currentStatus = result.status
+                return result
+            }
+            return IPCCommandResult(ok: true, status: state.currentStatus, message: nil)
+        }
+        return outcome
+    }
+
+    @discardableResult
+    func disconnectSession() async throws -> IPCCommandResult {
+        let next = lock.withLock { state -> SessionStatus in
+            state.disconnectCount += 1
+            let nextStatus = SessionStatus(
+                sessionID: state.currentStatus.sessionID,
+                revision: state.currentStatus.revision + 1,
+                phase: .disconnected,
+                stage: .idle
+            )
+            state.currentStatus = nextStatus
+            return nextStatus
+        }
+        return IPCCommandResult(ok: true, status: next, message: nil)
+    }
+
+    @discardableResult
+    func resetNetwork() async throws -> IPCCommandResult {
+        let next = lock.withLock { state -> SessionStatus in
+            state.resetNetworkCount += 1
+            let nextStatus = SessionStatus(
+                sessionID: state.currentStatus.sessionID,
+                revision: state.currentStatus.revision + 1,
+                phase: .disconnected,
+                stage: .idle
+            )
+            state.currentStatus = nextStatus
+            return nextStatus
+        }
+        return IPCCommandResult(ok: true, status: next, message: nil)
+    }
+
+    func fetchConnections() async throws -> [ConnectionSnapshot] {
+        try lock.withLock { state in
+            state.fetchConnectionsCount += 1
+            if let error = state.fetchConnectionsError {
+                throw error
+            }
+            if !state.connectionsQueue.isEmpty {
+                let batch = state.connectionsQueue.removeFirst()
+                state.latestConnections = batch
+                return batch
+            }
+            return state.latestConnections
+        }
+    }
+
+    func fetchDiagnostics(appVersion: String) async throws -> DiagnosticExport {
+        try lock.withLock { state in
+            if let error = state.diagnosticsError {
+                throw error
+            }
+            return state.diagnosticsExport
+        }
+    }
+
+    func notifyNetworkChange(_ reason: NetworkChangeReason) async {
+        lock.withLock { $0.networkNotifications.append(reason) }
+    }
+
+    @discardableResult
+    func setDebugLogging(_ enabled: Bool) async throws -> IPCCommandResult {
+        let status = lock.withLock { state -> SessionStatus in
+            state.debugLoggingCalls.append(enabled)
+            return state.currentStatus
+        }
+        return IPCCommandResult(ok: true, status: status, message: "Debug updated")
+    }
+}
+
+private final class MockExternalIPFetcher: ExternalIPFetching, @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<@Sendable () async -> String?>
+
+    init(_ handler: @escaping @Sendable () async -> String?) {
+        self.lock = OSAllocatedUnfairLock(initialState: handler)
+    }
+
+    func setHandler(_ handler: @escaping @Sendable () async -> String?) {
+        lock.withLock { $0 = handler }
+    }
+
+    func fetchCurrentIP() async -> String? {
+        let handler = lock.withLock { $0 }
+        return await handler()
+    }
+}
+
+private final class MockBypassPinger: BypassPinging, @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<@Sendable (String) async -> Int?>
+
+    init(_ handler: @escaping @Sendable (String) async -> Int?) {
+        self.lock = OSAllocatedUnfairLock(initialState: handler)
+    }
+
+    func setHandler(_ handler: @escaping @Sendable (String) async -> Int?) {
+        lock.withLock { $0 = handler }
+    }
+
+    func measurePing(profileURL: String) async -> Int? {
+        let handler = lock.withLock { $0 }
+        return await handler(profileURL)
+    }
+}
+
+private final class MockProcessDiscoverer: ProcessDiscovering, @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<[DiscoveredProcess]>
+
+    init(processes: [DiscoveredProcess] = []) {
+        self.lock = OSAllocatedUnfairLock(initialState: processes)
+    }
+
+    func setProcesses(_ processes: [DiscoveredProcess]) {
+        lock.withLock { $0 = processes }
+    }
+
+    func listProcesses() async -> [DiscoveredProcess] {
+        lock.withLock { $0 }
+    }
+}
+
+private final class MockNetworkEventMonitor: NetworkEventMonitoring, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<(@Sendable (NetworkChangeReason) -> Void)?>(initialState: nil)
+
+    func start(onChange: @escaping @Sendable (NetworkChangeReason) -> Void) {
+        lock.withLock { $0 = onChange }
+    }
+
+    func stop() {
+        lock.withLock { $0 = nil }
+    }
+
+    func emit(_ reason: NetworkChangeReason) {
+        let handler = lock.withLock { $0 }
+        handler?(reason)
+    }
+}
+
+private final class MockRussiaPackSync: RussiaPackSyncing, @unchecked Sendable {
+    private struct State: Sendable {
+        var ensureBaseCalls: Int = 0
+        var updateCalls: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var ensureBaseCalls: Int { lock.withLock { $0.ensureBaseCalls } }
+    var updateCalls: Int { lock.withLock { $0.updateCalls } }
+
+    func ensureBase(in dataDir: URL) throws {
+        lock.withLock { $0.ensureBaseCalls += 1 }
+    }
+
+    func updateFromRemote(in dataDir: URL) async throws {
+        lock.withLock { $0.updateCalls += 1 }
+    }
+}
+
+private final class MockRuleSetSync: RuleSetSyncing, @unchecked Sendable {
+    private struct State: Sendable {
+        var readyTags: Set<String>
+        var downloadCalls: [[String]] = []
+        var downloadHandler: (@Sendable ([String], URL, String) async -> [String: Result<URL, Error>])?
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(readyTags: Set<String> = [RuleSetManager.adsRuleSetTag]) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(readyTags: readyTags))
+    }
+
+    func setDownloadHandler(
+        _ handler: @escaping @Sendable ([String], URL, String) async -> [String: Result<URL, Error>]
+    ) {
+        lock.withLock { $0.downloadHandler = handler }
+    }
+
+    func markReady(_ tag: String) {
+        _ = lock.withLock { $0.readyTags.insert(tag) }
+    }
+
+    var downloadCalls: [[String]] {
+        lock.withLock { $0.downloadCalls }
+    }
+
+    func resolveRuleSets(rules: RoutingRules, dataDir: URL, now: Date) async -> RuleSetResolution {
+        let readyTags = lock.withLock { $0.readyTags }
+        var tags: [String] = [RuleSetManager.adsRuleSetTag]
+        var seen: Set<String> = [RuleSetManager.adsRuleSetTag]
+        if rules.routingMode == .rule {
+            for raw in rules.geoRules {
+                if let parsed = try? GeoRuleValidator.parseEntry(raw),
+                   let spec = parsed.associatedRuleSetSpec,
+                   seen.insert(spec.tag).inserted
+                {
+                    tags.append(spec.tag)
+                }
+            }
+        }
+
+        let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+        var readyPaths: [String: String] = [:]
+        var missingRequired: [String] = []
+        var missingOptional: [String] = []
+
+        for tag in tags {
+            if readyTags.contains(tag) {
+                readyPaths[tag] = geoDir.appendingPathComponent("\(tag).srs").path
+            } else if RuleSetClassification.isOptionalTag(tag) {
+                missingOptional.append(tag)
+            } else {
+                missingRequired.append(tag)
+            }
+        }
+
+        return RuleSetResolution(
+            readyPaths: readyPaths,
+            missingRequired: missingRequired,
+            missingOptional: missingOptional,
+            staleTags: []
+        )
+    }
+
+    func downloadAndVerify(tags: [String], dataDir: URL, singBoxPath: String) async -> [String: Result<URL, Error>] {
+        let handler = lock.withLock { state -> (@Sendable ([String], URL, String) async -> [String: Result<URL, Error>])? in
+            state.downloadCalls.append(tags)
+            return state.downloadHandler
+        }
+        if let handler {
+            return await handler(tags, dataDir, singBoxPath)
+        }
+        let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+        return lock.withLock { state in
+            var results: [String: Result<URL, Error>] = [:]
+            for tag in tags {
+                state.readyTags.insert(tag)
+                results[tag] = .success(geoDir.appendingPathComponent("\(tag).srs"))
+            }
+            return results
+        }
+    }
+}
+
+private final class MockHelperInstallerService: HelperInstalling, @unchecked Sendable {
+    private struct State: Sendable {
+        var installed: Bool
+        var installCalls: Int = 0
+        var uninstallCalls: Int = 0
+        var installError: Error?
+        var uninstallError: Error?
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(installed: Bool) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(installed: installed))
+    }
+
+    var installCalls: Int { lock.withLock { $0.installCalls } }
+    var uninstallCalls: Int { lock.withLock { $0.uninstallCalls } }
+
+    func setInstalled(_ installed: Bool) {
+        lock.withLock { $0.installed = installed }
+    }
+
+    func isInstalled() -> Bool {
+        lock.withLock { $0.installed }
+    }
+
+    func install() async throws {
+        let err = lock.withLock { state -> Error? in
+            state.installCalls += 1
+            return state.installError
+        }
+        if let err { throw err }
+        lock.withLock { $0.installed = true }
+    }
+
+    func uninstall() async throws {
+        let err = lock.withLock { state -> Error? in
+            state.uninstallCalls += 1
+            return state.uninstallError
+        }
+        if let err { throw err }
+        lock.withLock { $0.installed = false }
+    }
+}
+
+// MARK: - Suite
+
+@Suite("ViewModels (RoutingViewModel, MonitorViewModel, AppViewModel)")
+@MainActor
+struct ViewModelsTests {
+    private static let sampleVLESSURL = "vless://11111111-1111-1111-1111-111111111111@vpn-one.example.com:443?security=tls&type=ws#Node%20One"
+    private static let sampleHy2URL = "hy2://s3cr3tPass@vpn-two.example.com:443,20000-30000?sni=edge.example.com#Node%20Two"
+
+    private func makeTempDir() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mavlessok-vmtests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func makeSnapshot(
+        id: String = UUID().uuidString,
+        start: String = "2026-12-14T10:00:00Z",
+        upload: UInt64 = 0,
+        download: UInt64 = 0,
+        chains: [String] = ["proxy"],
+        rule: String = "rule",
+        network: String = "tcp",
+        host: String = "example.com",
+        destinationIP: String = "",
+        destinationPort: UInt16 = 443,
+        processPath: String = ""
+    ) -> ConnectionSnapshot {
+        ConnectionSnapshot(
+            id: id,
+            start: start,
+            upload: upload,
+            download: download,
+            chains: chains,
+            rule: rule,
+            metadata: ConnectionMetadata(
+                network: network,
+                host: host,
+                destinationIP: destinationIP,
+                destinationPort: destinationPort,
+                processPath: processPath
+            )
+        )
+    }
+
+    // MARK: - RoutingViewModel Tests
+
+    @Test("RoutingViewModel enforces 50-step Undo/Redo cap across 55 mutations and clears redo on new edit")
+    func routingUndoRedo50StepCap() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rulesURL = root.appendingPathComponent("routing.json")
+        var callbackCount = 0
+        let vm = RoutingViewModel(
+            rulesFileURL: rulesURL,
+            processDiscovery: MockProcessDiscoverer(),
+            onRulesChanged: { _ in callbackCount += 1 }
+        )
+
+        #expect(vm.rules == .default)
+        #expect(!vm.canUndo)
+        #expect(!vm.canRedo)
+
+        for i in 1...55 {
+            let summary = vm.addDomain("site\(i).example.com")
+            #expect(summary.added == ["site\(i).example.com"])
+            #expect(summary.errors.isEmpty)
+        }
+
+        #expect(callbackCount == 55)
+        #expect(vm.rules.domains.count == 55)
+        #expect(vm.undoCount == 50)
+        #expect(vm.redoCount == 0)
+
+        for _ in 0..<50 {
+            #expect(vm.undo())
+        }
+
+        // Oldest 5 steps were evicted from the 50-step stack, so domains 1...5 remain.
+        #expect(!vm.canUndo)
+        #expect(vm.undoCount == 0)
+        #expect(vm.redoCount == 50)
+        #expect(vm.rules.domains == (1...5).map { "site\($0).example.com" })
+
+        // Redo 3 steps then apply a new edit -> redo stack must clear.
+        #expect(vm.redo())
+        #expect(vm.redo())
+        #expect(vm.redo())
+        #expect(vm.rules.domains.count == 8)
+        #expect(vm.redoCount == 47)
+
+        _ = vm.addDomain("fresh.example.org")
+        #expect(vm.redoCount == 0)
+        #expect(!vm.canRedo)
+        #expect(vm.rules.domains.last == "fresh.example.org")
+    }
+
+    @Test("RoutingViewModel parses multiline domains, skips duplicates, reports errors, and persists atomically")
+    func routingMultilineParsingPresetsAndCasePreservation() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rulesURL = root.appendingPathComponent("routing.json")
+        var observedRules: [RoutingRules] = []
+        let vm = RoutingViewModel(
+            rulesFileURL: rulesURL,
+            processDiscovery: MockProcessDiscoverer(),
+            onRulesChanged: { observedRules.append($0) }
+        )
+
+        let result = vm.addDomains(fromMultilineText: "https://youtube.com/watch?v=1\nwww.github.com\ninvalid")
+        #expect(result.added == ["youtube.com", "github.com"])
+        #expect(result.errors.count == 1)
+        #expect(vm.rules.domains == ["youtube.com", "github.com"])
+        #expect(vm.lastError != nil)
+        #expect(observedRules.count == 1)
+
+        // Duplicate paste does not mutate or push undo
+        let dupResult = vm.addDomains(fromMultilineText: "https://www.youtube.com/shorts/123\ngithub.com")
+        #expect(dupResult.added.isEmpty)
+        #expect(dupResult.skippedDuplicates == ["youtube.com", "github.com"])
+        #expect(vm.undoCount == 1)
+
+        // Exact Darwin case preservation for processes ("Python" vs "python")
+        let procSummary = vm.addProcesses(fromMultilineText: "Python\npython\nSafari")
+        #expect(procSummary.added == ["Python", "python", "Safari"])
+        #expect(vm.rules.processes == ["Python", "python", "Safari"])
+
+        // 4 Presets + mode switching
+        #expect(vm.russiaPackEnabled)
+        vm.setPreset(.telegramCombo, enabled: true)
+        vm.setPreset(.discordCombo, enabled: true)
+        vm.setPreset(.google, enabled: true)
+        #expect(vm.rules.geoRules == ["russia_pack", "telegram_combo", "discord_combo", "geosite:google"])
+
+        vm.russiaPackEnabled = false
+        #expect(!vm.isPresetEnabled(.russiaPack))
+
+        vm.setRoutingMode(.global)
+        #expect(vm.routingMode == .global)
+        #expect(!vm.isRuleModeWithoutEntries)
+
+        // Reload from disk verifies atomic persistence
+        let diskRules = RoutingRulesStore().load(from: rulesURL)
+        #expect(diskRules == vm.rules)
+
+        // Multiline Geo rules + clear helpers + empty banner state
+        let geoBulk = vm.addGeoRules(fromMultilineText: "geosite:netflix\nBAD_GEO\ngeoip:ru\ngeosite:netflix")
+        #expect(geoBulk.added == ["geosite:netflix", "geoip:ru"])
+        #expect(geoBulk.errors.count == 1)
+        #expect(geoBulk.skippedDuplicates == ["geosite:netflix"])
+
+        vm.setRoutingMode(.rule)
+        #expect(!vm.isRuleModeWithoutEntries)
+        #expect(vm.clearDomains())
+        #expect(vm.clearGeoRules())
+        #expect(vm.clearProcesses())
+        #expect(vm.isRuleModeWithoutEntries)
+        #expect(vm.undo())
+        #expect(!vm.isRuleModeWithoutEntries)
+    }
+
+    @Test("RoutingViewModel leaves rules and Undo/Redo stack unchanged when routing.json save fails")
+    func routingAtomicSaveFailureKeepsStateUnchanged() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rulesURL = root.appendingPathComponent("routing.json")
+        let shouldFailSave = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var callbackCount = 0
+
+        let vm = RoutingViewModel(
+            rulesFileURL: rulesURL,
+            processDiscovery: MockProcessDiscoverer(),
+            onRulesChanged: { _ in callbackCount += 1 },
+            saveHandler: { rules, url in
+                if shouldFailSave.withLock({ $0 }) {
+                    throw MockViewModelError.diskWriteFailed
+                }
+                try RoutingRulesStore().save(rules, to: url)
+            }
+        )
+
+        _ = vm.addDomain("initial.example.com")
+        #expect(vm.rules.domains == ["initial.example.com"])
+        #expect(vm.undoCount == 1)
+        #expect(callbackCount == 1)
+
+        shouldFailSave.withLock { $0 = true }
+
+        // 1. Add mutation fails on save -> memory and undo stack unchanged
+        let failedAdd = vm.addDomain("broken-save.example.com")
+        #expect(failedAdd.saveFailed)
+        #expect(failedAdd.added.isEmpty)
+        #expect(vm.rules.domains == ["initial.example.com"])
+        #expect(vm.undoCount == 1)
+        #expect(vm.redoCount == 0)
+        #expect(vm.lastError != nil)
+        #expect(callbackCount == 1)
+
+        // 2. Undo also fails safely when save fails
+        #expect(!vm.undo())
+        #expect(vm.rules.domains == ["initial.example.com"])
+        #expect(vm.undoCount == 1)
+        #expect(vm.redoCount == 0)
+        #expect(callbackCount == 1)
+    }
+
+    @Test("RoutingViewModel refreshes discovered processes, hides already added ones, and preserves case")
+    func routingProcessPickerFiltering() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let discoverer = MockProcessDiscoverer(processes: [
+            DiscoveredProcess(id: "Safari", name: "Safari", isRegularApp: true, bundleIdentifier: "com.apple.Safari"),
+            DiscoveredProcess(id: "Terminal", name: "Терминал", isRegularApp: true, bundleIdentifier: "com.apple.Terminal"),
+            DiscoveredProcess(id: "Python", name: "Python", isRegularApp: false),
+            DiscoveredProcess(id: "python", name: "python", isRegularApp: false)
+        ])
+
+        let vm = RoutingViewModel(
+            rulesFileURL: root.appendingPathComponent("routing.json"),
+            processDiscovery: discoverer
+        )
+
+        await vm.refreshProcesses()
+        #expect(vm.availableRegularProcesses.map(\.id) == ["Safari", "Terminal"])
+        #expect(vm.availableBackgroundProcesses.map(\.id) == ["Python", "python"])
+
+        vm.processSearchQuery = "терм"
+        #expect(vm.availableRegularProcesses.map(\.id) == ["Terminal"])
+
+        let added = vm.addDiscoveredProcess(vm.availableRegularProcesses[0])
+        #expect(added.added == ["Terminal"])
+        #expect(vm.rules.processes == ["Terminal"])
+        vm.processSearchQuery = ""
+        #expect(vm.availableRegularProcesses.map(\.id) == ["Safari"])
+    }
+
+    // MARK: - MonitorViewModel Tests
+
+    @Test("MonitorViewModel deduplicates by 5-part key, filters :53 and block, and computes VPN/DIRECT counts")
+    func monitorDeduplicationFilteringAndCounters() {
+        let helper = MockHelperController()
+        let monitor = MonitorViewModel(helperClient: helper)
+
+        let snapshots: [ConnectionSnapshot] = [
+            // Duplicate pair 1 -> sums upload/download, keeps earlier start (09:59:50Z)
+            makeSnapshot(
+                id: "c1",
+                start: "2026-12-14T10:00:05Z",
+                upload: 120,
+                download: 400,
+                chains: ["proxy"],
+                rule: "domain_suffix=youtube.com",
+                network: "tcp",
+                host: "youtube.com",
+                destinationPort: 443,
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+            ),
+            makeSnapshot(
+                id: "c2",
+                start: "2026-12-14T09:59:50Z",
+                upload: 80,
+                download: 600,
+                chains: ["proxy"],
+                rule: "domain_suffix=youtube.com",
+                network: "TCP",
+                host: "youtube.com",
+                destinationPort: 443,
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+            ),
+            // Direct flow (kept)
+            makeSnapshot(
+                id: "c3",
+                start: "2026-12-14T10:00:01Z",
+                upload: 50,
+                download: 150,
+                chains: ["direct"],
+                rule: "default",
+                network: "tcp",
+                host: "ya.ru",
+                destinationPort: 443,
+                processPath: ""
+            ),
+            // Filtered out: port 53 DNS
+            makeSnapshot(
+                id: "c4",
+                start: "2026-12-14T10:00:02Z",
+                upload: 10,
+                download: 20,
+                chains: ["proxy"],
+                rule: "hijack-dns",
+                network: "udp",
+                host: "1.1.1.1",
+                destinationPort: 53,
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+            ),
+            // Filtered out: block route
+            makeSnapshot(
+                id: "c5",
+                start: "2026-12-14T10:00:03Z",
+                upload: 10,
+                download: 20,
+                chains: ["block"],
+                rule: "geosite-category-ads-all",
+                network: "tcp",
+                host: "ads.example.com",
+                destinationPort: 443,
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+            )
+        ]
+
+        monitor.applyConnections(snapshots, sessionID: 1, regularProcessIDs: ["Safari"])
+
+        #expect(monitor.vpnCount == 1)
+        #expect(monitor.directCount == 1)
+        #expect(monitor.countsSummary == "VPN: 1 | DIRECT: 1")
+        #expect(monitor.connections.count == 2)
+
+        let safariRow = monitor.connections.first { $0.processName == "Safari" }
+        #expect(safariRow?.upload == 200)
+        #expect(safariRow?.download == 1000)
+        #expect(safariRow?.start == "2026-12-14T09:59:50Z")
+        #expect(safariRow?.isVPN == true)
+        #expect(safariRow?.isRegularApp == true)
+
+        let osRow = monitor.connections.first { $0.processName == "Служба ОС" }
+        #expect(osRow?.isVPN == false)
+        #expect(osRow?.isRegularApp == false)
+
+        // Route filter & search filter
+        monitor.routeFilter = .direct
+        #expect(monitor.connections.count == 1)
+        #expect(monitor.connections.first?.host == "ya.ru")
+        #expect(monitor.vpnCount == 1)
+        #expect(monitor.directCount == 1)
+
+        monitor.routeFilter = .all
+        monitor.searchQuery = "youtube"
+        #expect(monitor.connections.count == 1)
+        #expect(monitor.connections.first?.processName == "Safari")
+    }
+
+    @Test("MonitorViewModel ranks regular apps above OS service across desc, asc, and none in all sort keys")
+    func monitorSortingPrimaryGroupInvariant() {
+        let helper = MockHelperController()
+        let monitor = MonitorViewModel(helperClient: helper)
+
+        // Deliberately give "Служба ОС" MORE traffic and earlier/later timestamps and alphabetical ordering
+        // so only primary sort (regular > OS service) keeps Safari on top across all 3 directions.
+        let snapshots = [
+            makeSnapshot(
+                id: "os-1",
+                start: "2026-12-14T10:05:00Z",
+                upload: 10_000,
+                download: 50_000,
+                chains: ["direct"],
+                host: "a-service.example.com",
+                destinationPort: 443,
+                processPath: ""
+            ),
+            makeSnapshot(
+                id: "safari-low",
+                start: "2026-12-14T10:00:00Z",
+                upload: 10,
+                download: 20,
+                chains: ["proxy"],
+                host: "z-safari.example.com",
+                destinationPort: 443,
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+            ),
+            makeSnapshot(
+                id: "curl-mid",
+                start: "2026-12-14T10:02:00Z",
+                upload: 5_000,
+                download: 5_000,
+                chains: ["proxy"],
+                host: "curl.example.com",
+                destinationPort: 443,
+                processPath: "/usr/bin/curl"
+            )
+        ]
+
+        monitor.applyConnections(snapshots, sessionID: 1, regularProcessIDs: ["Safari"])
+
+        for key in MonitorSortKey.allCases {
+            for direction in MonitorSortDirection.allCases {
+                monitor.sortKey = key
+                monitor.sortDirection = direction
+                let ordered = monitor.connections
+                #expect(ordered.count == 3)
+                #expect(ordered.first?.processName == "Safari", "Expected Safari first for \(key) \(direction)")
+                let safariIndex = ordered.firstIndex { $0.processName == "Safari" }!
+                let osIndex = ordered.firstIndex { $0.processName == "Служба ОС" }!
+                #expect(safariIndex < osIndex, "Expected Safari above Служба ОС for \(key) \(direction)")
+            }
+        }
+    }
+
+    @Test("MonitorViewModel accumulates process history within a session and resets on sessionID change")
+    func monitorProcessHistoryResetsOnSessionIDChange() {
+        let helper = MockHelperController()
+        let monitor = MonitorViewModel(helperClient: helper)
+
+        // Tick 1 (session 1): Safari + curl
+        monitor.applyConnections([
+            makeSnapshot(host: "a.com", processPath: "/Applications/Safari.app/Contents/MacOS/Safari"),
+            makeSnapshot(host: "b.com", processPath: "/usr/bin/curl")
+        ], sessionID: 1, regularProcessIDs: ["Safari"])
+        #expect(Set(monitor.observedProcesses) == Set(["Safari", "curl"]))
+
+        // Tick 2 (session 1): Safari closes, Telegram opens -> Safari still retained in session 1 history
+        monitor.applyConnections([
+            makeSnapshot(host: "c.com", processPath: "/Applications/Telegram.app/Contents/MacOS/Telegram")
+        ], sessionID: 1, regularProcessIDs: ["Safari", "Telegram"])
+        #expect(Set(monitor.observedProcesses) == Set(["Safari", "curl", "Telegram"]))
+
+        monitor.selectedProcessFilter = "Safari"
+        #expect(monitor.connections.isEmpty)
+
+        // Session changes to 2 -> accumulated process history and process filter reset cleanly
+        monitor.applyConnections([
+            makeSnapshot(host: "d.com", processPath: "/Applications/Firefox.app/Contents/MacOS/Firefox")
+        ], sessionID: 2, regularProcessIDs: ["Firefox"])
+        #expect(monitor.observedProcesses == ["Firefox"])
+        #expect(monitor.selectedProcessFilter == nil)
+        #expect(monitor.connections.count == 1)
+    }
+
+    @Test("MonitorViewModel polls at configured interval and stops cleanly on stopPolling")
+    func monitorPollingLifecycleAndErrorRetention() async throws {
+        let helper = MockHelperController()
+        helper.enqueueConnections([
+            [makeSnapshot(host: "first.example.com", processPath: "/Applications/Safari.app/Contents/MacOS/Safari")]
+        ])
+
+        let monitor = MonitorViewModel(
+            helperClient: helper,
+            pollInterval: .milliseconds(30)
+        )
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 1, phase: .ready, stage: .verifiedDNS))
+        monitor.startPolling()
+
+        for _ in 0..<30 where helper.fetchConnectionsCount < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(helper.fetchConnectionsCount >= 2)
+        #expect(monitor.isHelperReachable)
+        #expect(monitor.connections.map(\.host) == ["first.example.com"])
+
+        // Error preserves last received data and marks helper unreachable
+        helper.setFetchConnectionsError(MockViewModelError.helperUnavailable)
+        let prevCount = helper.fetchConnectionsCount
+        for _ in 0..<30 where helper.fetchConnectionsCount == prevCount {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(!monitor.isHelperReachable)
+        #expect(monitor.connections.map(\.host) == ["first.example.com"])
+
+        monitor.stopPolling()
+        let countAfterStop = helper.fetchConnectionsCount
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(helper.fetchConnectionsCount == countAfterStop)
+
+        // Verify duration & bytes formatters (`docs/04` §3) and disconnect history reset
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(MonitorViewModel.formatDuration(from: baseDate, now: baseDate.addingTimeInterval(12)) == "12s")
+        #expect(MonitorViewModel.formatDuration(from: baseDate, now: baseDate.addingTimeInterval(190)) == "3m 10s")
+        #expect(MonitorViewModel.formatDuration(from: baseDate, now: baseDate.addingTimeInterval(3900)) == "1h 05m")
+        #expect(MonitorViewModel.formatBytes(512) == "512 B")
+        #expect(MonitorViewModel.formatBytes(2048) == "2.0 KB")
+
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .disconnected, stage: .idle))
+        #expect(monitor.observedProcesses.isEmpty)
+        #expect(monitor.connections.isEmpty)
+    }
+
+    // MARK: - AppViewModel Tests
+
+    @Test("AppViewModel drops stale status revisions and resets tracking on helper reconnect")
+    func appViewModelRevisionGuardAndReconnectReset() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        helper.setHelloReplies([
+            HelloReply(
+                helperVersion: "1.2.9",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: SessionStatus(sessionID: 1, revision: 3, phase: .ready, stage: .verifiedDNS)
+            ),
+            // After daemon restart, revision starts back at 1
+            HelloReply(
+                helperVersion: "1.2.9",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: SessionStatus(sessionID: 1, revision: 1, phase: .disconnected, stage: .idle)
+            )
+        ])
+
+        let appVM = makeAppViewModel(root: root, helper: helper)
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        #expect(appVM.status == SessionStatus(sessionID: 1, revision: 3, phase: .ready, stage: .verifiedDNS))
+
+        // Push higher revision -> accepted
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 5, phase: .degraded, stage: .dnsProbe)))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(appVM.status.revision == 5)
+        #expect(appVM.phase == .degraded)
+
+        // Push stale revision <= 5 -> dropped
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 5, phase: .disconnected, stage: .idle)))
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 4, phase: .failed, stage: .coreExit, detail: "stale")))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(appVM.status.revision == 5)
+        #expect(appVM.phase == .degraded)
+
+        // Reconnect after helper restart resets revision tracking and accepts revision 1
+        try await appVM.reconnectHelper()
+        #expect(appVM.status.revision == 1)
+        #expect(appVM.phase == .disconnected)
+    }
+
+    @Test("AppViewModel ignores stale ExternalIP and BypassPing responses after sessionID or profile change")
+    func appViewModelSessionBoundExternalIPAndPing() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        let ipFetchCall = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let pingCall = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let session1Gate = AsyncGate()
+
+        let ipFetcher = MockExternalIPFetcher {
+            let index = ipFetchCall.withLock { val -> Int in
+                val += 1
+                return val
+            }
+            if index == 1 {
+                await session1Gate.wait()
+                return "198.51.100.1"
+            }
+            return "203.0.113.2"
+        }
+
+        let pinger = MockBypassPinger { _ in
+            let index = pingCall.withLock { val -> Int in
+                val += 1
+                return val
+            }
+            if index == 1 {
+                await session1Gate.wait()
+                return 999
+            }
+            return 24
+        }
+
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            externalIPService: ipFetcher,
+            bypassPingService: pinger
+        )
+        _ = try appVM.addProfile(name: "Node 1", url: Self.sampleVLESSURL)
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        // Enter ready for sessionID = 1 -> triggers slow ExternalIP & Ping for session 1
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        for _ in 0..<40 where ipFetchCall.withLock({ $0 }) < 1 || pingCall.withLock({ $0 }) < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Transition to sessionID = 2 before session 1 probes return
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 2, revision: 4, phase: .ready, stage: .verifiedDNS)))
+        for _ in 0..<40 where appVM.externalIP != "203.0.113.2" || appVM.pingMillis != 24 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Now release slow session 1 probes -> their stale results MUST be ignored!
+        session1Gate.open()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(appVM.status.sessionID == 2)
+        #expect(appVM.externalIP == "203.0.113.2")
+        #expect(appVM.pingMillis == 24)
+
+        // Switching profile while ready also invalidates in-flight IP/ping for old profile
+        let p2 = try appVM.addProfile(name: "Node 2", url: Self.sampleHy2URL)
+        let profileSwitchGate = AsyncGate()
+        ipFetcher.setHandler {
+            await profileSwitchGate.wait()
+            return "198.51.100.222"
+        }
+        pinger.setHandler { _ in
+            await profileSwitchGate.wait()
+            return 777
+        }
+        appVM.refreshPing()
+        await appVM.selectProfile(id: p2.id)
+        profileSwitchGate.open()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(appVM.pingMillis != 777)
+        #expect(appVM.externalIP != "198.51.100.222")
+    }
+
+    @Test("AppViewModel caps log buffer at 250 entries and sanitizes diagnostic export")
+    func appViewModelLogCapAndDiagnosticPrivacy() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        helper.setDiagnosticsExport(
+            DiagnosticExport(
+                appVersion: "1.2.9",
+                events: [
+                    DiagnosticEvent(
+                        utc: "2026-12-14T10:00:00Z",
+                        sessionID: 1,
+                        kind: "verified_dns",
+                        dnsID: 42,
+                        outbound: "remote-dns via proxy",
+                        mode: .rule
+                    )
+                ]
+            )
+        )
+
+        let appVM = makeAppViewModel(root: root, helper: helper)
+        _ = try appVM.addProfile(name: "Secret Node", url: Self.sampleVLESSURL)
+        _ = appVM.routingViewModel.addDomain("private-user-site.example")
+        _ = appVM.routingViewModel.addProcess("SecretProcessName")
+
+        for i in 1...300 {
+            appVM.appendLog(level: .info, message: "Log line \(i)")
+        }
+
+        #expect(appVM.logs.count == 250)
+        #expect(appVM.logs.first?.message == "Log line 51")
+        #expect(appVM.logs.last?.message == "Log line 300")
+        #expect(appVM.logs.last?.formattedLine.hasPrefix("[") == true)
+
+        let exportedData = try await appVM.exportDiagnostics()
+        let exportedJSON = try #require(String(data: exportedData, encoding: .utf8))
+        #expect(exportedJSON.contains("verified_dns"))
+        #expect(exportedJSON.contains("1.2.9"))
+        #expect(!exportedJSON.contains("11111111-1111-1111-1111-111111111111"))
+        #expect(!exportedJSON.contains("vpn-one.example.com"))
+        #expect(!exportedJSON.contains("vless://"))
+        #expect(!exportedJSON.contains("Secret Node"))
+        #expect(!exportedJSON.contains("private-user-site.example"))
+        #expect(!exportedJSON.contains("SecretProcessName"))
+    }
+
+    @Test("AppViewModel replaces active session on profile switch and refreshes pending_rules after .srs sync")
+    func appViewModelProfileReplaceAndPendingRulesRefresh() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        let russiaPack = MockRussiaPackSync()
+        let ruleSetSync = MockRuleSetSync(readyTags: [RuleSetManager.adsRuleSetTag])
+        let downloadGate = AsyncGate()
+
+        ruleSetSync.setDownloadHandler { tags, dataDir, _ in
+            await downloadGate.wait()
+            for tag in tags {
+                ruleSetSync.markReady(tag)
+            }
+            let geoDir = RuleSetManager.cacheDirectory(in: dataDir)
+            return Dictionary(uniqueKeysWithValues: tags.map { ($0, .success(geoDir.appendingPathComponent("\($0).srs"))) })
+        }
+
+        helper.setRefreshHandler { rules, _, current in
+            if rules.geoRules.contains("geosite:netflix") && !ruleSetSync.downloadCalls.isEmpty {
+                return IPCCommandResult(ok: true, status: current, message: nil)
+            }
+            if rules.geoRules.contains("geosite:netflix") {
+                return IPCCommandResult(ok: true, status: current, message: "Новые правила ожидают списки: geosite-netflix")
+            }
+            return IPCCommandResult(ok: true, status: current, message: nil)
+        }
+
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            russiaPackSync: russiaPack,
+            ruleSetSync: ruleSetSync
+        )
+        let p1 = try appVM.addProfile(name: "One", url: Self.sampleVLESSURL)
+        let p2 = try appVM.addProfile(name: "Two", url: Self.sampleHy2URL)
+        #expect(appVM.selectedProfileID == p1.id)
+
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        for _ in 0..<40 where russiaPack.updateCalls < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(russiaPack.ensureBaseCalls >= 1)
+        #expect(russiaPack.updateCalls >= 1)
+
+        // Move session to .ready
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 2, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Switch profile in .ready -> triggers replace connectSession
+        await appVM.selectProfile(id: p2.id)
+        #expect(helper.connectCalls.count == 1)
+        #expect(helper.connectCalls.first?.url == p2.url)
+        #expect(helper.connectCalls.first?.replace == true)
+
+        // Return to .ready after replace
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 2, revision: 5, phase: .ready, stage: .verifiedDNS)))
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Live edit adding required geosite:netflix -> initial refresh + background .srs download -> automatic second refresh!
+        let addSummary = appVM.routingViewModel.addGeoRule("geosite:netflix")
+        #expect(addSummary.added == ["geosite:netflix"])
+
+        for _ in 0..<40 where ruleSetSync.downloadCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(helper.refreshCalls.count == 1)
+        #expect(ruleSetSync.downloadCalls.contains { $0.contains("geosite-netflix") })
+
+        downloadGate.open()
+        for _ in 0..<40 where helper.refreshCalls.count < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(helper.refreshCalls.count == 2)
+    }
+
+    @Test("AppViewModel detects helper version mismatch and clears it after installHelper")
+    func appViewModelHelperVersionMismatchAndInstall() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        helper.setHelloReplies([
+            HelloReply(
+                helperVersion: "0.9.0",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: .initial
+            ),
+            HelloReply(
+                helperVersion: "1.2.9",
+                protocolVersion: 1,
+                coreVersions: CoreVersions(singBox: "1.13.21", xray: "26.11.9"),
+                status: .initial
+            )
+        ])
+
+        let installer = MockHelperInstallerService(installed: true)
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            helperInstaller: installer,
+            appVersion: "1.2.9"
+        )
+
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        #expect(appVM.isHelperInstalled)
+        #expect(!appVM.needsHelperInstall)
+        #expect(appVM.needsHelperUpdate)
+        #expect(appVM.helperVersion == "0.9.0")
+
+        await appVM.installHelper()
+        #expect(installer.installCalls == 1)
+        #expect(appVM.helperVersion == "1.2.9")
+        #expect(!appVM.needsHelperUpdate)
+    }
+
+    @Test("AppViewModel forwards network changes, toggles debug.enabled marker, and cancels connect with disconnect")
+    func appViewModelNetworkEventsDebugLoggingAndDisconnect() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        let networkMonitor = MockNetworkEventMonitor()
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            networkMonitor: networkMonitor
+        )
+        _ = try appVM.addProfile(name: "Primary", url: Self.sampleVLESSURL)
+
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        // 1. Connect then disconnect
+        await appVM.connect()
+        #expect(helper.connectCalls.count == 1)
+        #expect(appVM.phase == .starting)
+
+        // 2. Network monitor events forward to helper while operational
+        networkMonitor.emit(.wake)
+        networkMonitor.emit(.pathChanged)
+        for _ in 0..<40 where helper.networkNotifications.count < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(helper.networkNotifications == [.wake, .pathChanged])
+
+        // 3. Disconnect works even during .starting
+        await appVM.disconnect()
+        #expect(helper.disconnectCount == 1)
+        #expect(appVM.phase == .disconnected)
+
+        // 4. Debug logging toggles local marker and helper IPC
+        let markerURL = root.appendingPathComponent("logs/debug.enabled")
+        await appVM.setDebugLoggingEnabled(true)
+        #expect(appVM.debugLoggingEnabled)
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+        #expect(helper.debugLoggingCalls == [true])
+        #expect(appVM.logs.last?.message.contains("после перезапуска") == true)
+
+        await appVM.setDebugLoggingEnabled(false)
+        #expect(!appVM.debugLoggingEnabled)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+        #expect(helper.debugLoggingCalls == [true, false])
+    }
+
+    // MARK: - Helper Factory
+
+    private func makeAppViewModel(
+        root: URL,
+        helper: MockHelperController,
+        externalIPService: any ExternalIPFetching = MockExternalIPFetcher { "198.51.100.42" },
+        bypassPingService: any BypassPinging = MockBypassPinger { _ in 18 },
+        processDiscovery: any ProcessDiscovering = MockProcessDiscoverer(),
+        networkMonitor: any NetworkEventMonitoring = MockNetworkEventMonitor(),
+        russiaPackSync: any RussiaPackSyncing = MockRussiaPackSync(),
+        ruleSetSync: any RuleSetSyncing = MockRuleSetSync(),
+        helperInstaller: any HelperInstalling = MockHelperInstallerService(installed: true),
+        appVersion: String = "1.2.9"
+    ) -> AppViewModel {
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let logsDir = root.appendingPathComponent("logs", isDirectory: true)
+        let profileStore = ProfileStore(
+            metadataURL: dataDir.appendingPathComponent("profiles-meta.json"),
+            secretStore: InMemorySecretStore()
+        )
+        let routingVM = RoutingViewModel(
+            rulesFileURL: dataDir.appendingPathComponent("routing.json"),
+            processDiscovery: processDiscovery
+        )
+        let monitorVM = MonitorViewModel(
+            helperClient: helper,
+            processDiscovery: processDiscovery
+        )
+
+        return AppViewModel(
+            profileStore: profileStore,
+            routingViewModel: routingVM,
+            monitorViewModel: monitorVM,
+            helperClient: helper,
+            externalIPService: externalIPService,
+            bypassPingService: bypassPingService,
+            processDiscovery: processDiscovery,
+            networkMonitor: networkMonitor,
+            russiaPackSync: russiaPackSync,
+            ruleSetSync: ruleSetSync,
+            helperInstaller: helperInstaller,
+            dataDirectoryURL: dataDir,
+            logsDirectoryURL: logsDir,
+            appVersion: appVersion,
+            singBoxPath: "/usr/bin/true"
+        )
+    }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<(opened: Bool, waiters: [CheckedContinuation<Void, Never>])>(
+        initialState: (false, [])
+    )
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let alreadyOpen = lock.withLock { state -> Bool in
+                if state.opened {
+                    return true
+                }
+                state.waiters.append(continuation)
+                return false
+            }
+            if alreadyOpen {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let waiters = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.opened = true
+            let list = state.waiters
+            state.waiters.removeAll()
+            return list
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
