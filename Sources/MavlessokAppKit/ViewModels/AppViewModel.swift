@@ -89,6 +89,18 @@ public struct LiveHelperInstaller: HelperInstalling, Sendable {
     }
 }
 
+/// Errors thrown by `AppViewModel` mutations when a session transition prevents safe profile updates.
+public enum AppViewModelError: Error, LocalizedError, Equatable, Sendable {
+    case sessionTransitionInProgress
+
+    public var errorDescription: String? {
+        switch self {
+        case .sessionTransitionInProgress:
+            return "Дождитесь завершения текущего подключения или переключения профиля."
+        }
+    }
+}
+
 // MARK: - Log & Diagnostic Export Types
 
 /// Severity levels for the in-memory Event Log (`docs/04` §2.4).
@@ -474,6 +486,10 @@ public final class AppViewModel {
         phase == .starting || phase == .stopping || isActionInFlight
     }
 
+    public var canEditSelectedProfile: Bool {
+        !isActionInFlight && phase != .stopping
+    }
+
     public var shouldPromptHelperSheet: Bool {
         needsHelperInstall || needsHelperUpdate
     }
@@ -694,13 +710,20 @@ public final class AppViewModel {
     public func updateProfile(id: UUID, name: String, url: String) async throws -> ProfileItem {
         let wasSelected = (selectedProfileID == id)
         let previousURL = profiles.first { $0.id == id }?.url
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urlChanged = (previousURL != trimmedURL)
+
+        if wasSelected && urlChanged && (isActionInFlight || phase == .stopping) {
+            throw AppViewModelError.sessionTransitionInProgress
+        }
+
         let item = try profileStore.updateProfile(id: id, name: name, url: url)
         syncProfileStoreSnapshot()
         appendLog(level: .info, message: "Обновлён профиль «\(item.name)».")
 
         if wasSelected,
-           previousURL != item.url,
-           (phase == .ready || phase == .degraded)
+           urlChanged,
+           (phase == .ready || phase == .degraded || phase == .starting)
         {
             await replaceSession(with: item)
         }
@@ -709,6 +732,10 @@ public final class AppViewModel {
 
     public func deleteProfile(id: UUID) async throws {
         let wasSelected = (selectedProfileID == id)
+        if wasSelected && (isActionInFlight || phase == .stopping) {
+            throw AppViewModelError.sessionTransitionInProgress
+        }
+
         let removedName = profiles.first { $0.id == id }?.name ?? "Профиль"
         try profileStore.deleteProfile(id: id)
         syncProfileStoreSnapshot()

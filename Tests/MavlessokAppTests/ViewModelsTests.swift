@@ -1615,6 +1615,96 @@ struct ViewModelsTests {
         #expect(monitor.bannerMessage == "Монитор ждёт активную сессию.")
     }
 
+    @Test("Round 2: updateProfile and deleteProfile on selected profile reject pre-mutation when isActionInFlight while non-selected profiles succeed")
+    func round2ProfileUpdateDeleteInFlightConsistency() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        let connectStarted = AsyncGate()
+        let connectRelease = AsyncGate()
+
+        helper.setConnectHandler { call, current in
+            if !call.replace {
+                connectStarted.open()
+                await connectRelease.wait()
+            }
+            return IPCCommandResult(
+                ok: true,
+                status: SessionStatus(
+                    sessionID: current.sessionID + 1,
+                    revision: current.revision + 1,
+                    phase: .ready,
+                    stage: .verifiedDNS
+                ),
+                message: nil
+            )
+        }
+
+        let appVM = makeAppViewModel(root: root, helper: helper)
+        let p1 = try appVM.addProfile(name: "Active", url: Self.sampleVLESSURL)
+        let p2 = try appVM.addProfile(name: "Spare", url: Self.sampleHy2URL)
+        let p3 = try appVM.addProfile(name: "Third", url: Self.sampleVLESSURL)
+        #expect(appVM.selectedProfileID == p1.id)
+
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        // Start connect() -> holds isActionInFlight == true while awaiting connectSession
+        let connectTask = Task { @MainActor in
+            await appVM.connect()
+        }
+        await connectStarted.wait()
+
+        #expect(appVM.isActionInFlight)
+        #expect(!appVM.canEditSelectedProfile)
+
+        // 1. Selected profile URL edit during isActionInFlight must throw pre-mutation and leave ProfileStore intact
+        let updatedURL = "vless://22222222-2222-2222-2222-222222222222@changed.example.com:443?security=tls&type=ws#Changed"
+        await #expect(throws: AppViewModelError.sessionTransitionInProgress) {
+            _ = try await appVM.updateProfile(id: p1.id, name: "Changed", url: updatedURL)
+        }
+        #expect(appVM.selectedProfile?.url == Self.sampleVLESSURL)
+        #expect(appVM.profileStore.selectedProfile?.url == Self.sampleVLESSURL)
+
+        // 2. Selected profile delete during isActionInFlight must throw pre-mutation and leave ProfileStore intact
+        await #expect(throws: AppViewModelError.sessionTransitionInProgress) {
+            try await appVM.deleteProfile(id: p1.id)
+        }
+        #expect(appVM.profiles.count == 3)
+        #expect(appVM.selectedProfileID == p1.id)
+        #expect(appVM.profileStore.profiles.count == 3)
+
+        // 3. Name-only edit on selected profile (same URL) and edits/deletes on non-selected profiles succeed cleanly
+        let renamedActive = try await appVM.updateProfile(id: p1.id, name: "Active Renamed", url: Self.sampleVLESSURL)
+        #expect(renamedActive.name == "Active Renamed")
+        let updatedSpare = try await appVM.updateProfile(id: p2.id, name: "Spare Updated", url: updatedURL)
+        #expect(updatedSpare.url == updatedURL)
+        try await appVM.deleteProfile(id: p3.id)
+        #expect(appVM.profiles.count == 2)
+        #expect(helper.connectCalls.count == 1)
+
+        // Release initial connect -> session becomes .ready and canEditSelectedProfile becomes true
+        connectRelease.open()
+        await connectTask.value
+        #expect(!appVM.isActionInFlight)
+        #expect(appVM.canEditSelectedProfile)
+        #expect(appVM.phase == .ready)
+
+        // 4. Now editing selected profile URL or deleting selected profile replaces the active session cleanly
+        let finalUpdated = try await appVM.updateProfile(id: p1.id, name: "Active Replaced", url: updatedURL)
+        #expect(finalUpdated.url == updatedURL)
+        #expect(helper.connectCalls.count == 2)
+        #expect(helper.connectCalls.last?.replace == true)
+        #expect(helper.connectCalls.last?.url == updatedURL)
+
+        try await appVM.deleteProfile(id: p1.id)
+        #expect(appVM.selectedProfileID == p2.id)
+        #expect(helper.connectCalls.count == 3)
+        #expect(helper.connectCalls.last?.replace == true)
+        #expect(helper.connectCalls.last?.url == updatedURL)
+    }
+
     // MARK: - Helper Factory
 
     private func makeAppViewModel(
