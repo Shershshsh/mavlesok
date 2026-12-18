@@ -116,6 +116,16 @@ public actor DnsRestoreJournal {
         }
     }
 
+    /// Moves a corrupted `dns-restore.json` aside (`dns-restore.json.corrupt`) during explicit reset recovery.
+    public func quarantineCorruptJournalIfPresent() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return }
+        let corruptURL = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(fileURL.lastPathComponent + ".corrupt", isDirectory: false)
+        try? fm.removeItem(at: corruptURL)
+        try fm.moveItem(at: fileURL, to: corruptURL)
+    }
+
     // MARK: - Atomic Persistence
 
     private func writeEntriesAtomically(_ entries: [DnsRestoreEntry]) throws {

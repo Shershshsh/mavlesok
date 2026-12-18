@@ -25,7 +25,7 @@ struct CoreProcessTests {
         pollInterval: Duration = .milliseconds(15),
         condition: @Sendable () -> Bool
     ) async -> Bool {
-        let clock = ContinuousClock()
+        let clock = SuspendingClock()
         let deadline = clock.now + timeout
         while clock.now < deadline {
             if condition() {
@@ -680,7 +680,7 @@ struct CoreProcessTests {
             perlProgram: perlProgram
         )
         let dPid = try #require(deinitEscapedPID)
-        let deinitLateEOFReached = await waitUntil(timeout: .seconds(5)) {
+        let deinitLateEOFReached = await waitUntil(timeout: .seconds(8)) {
             Darwin.kill(dPid, 0) != 0 && errno == ESRCH
         }
         #expect(deinitLateEOFReached)

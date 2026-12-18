@@ -27,6 +27,13 @@ public protocol NetworkControlling: Sendable {
     func applyTunDNS(_ dnsIP: String, core: CoreKind) async throws -> [DnsRestoreEntry]
     func restoreDNSFromJournal() async throws
     func flushDNSCache() async throws
+    func recoverCorruptJournalIfPresent() async -> Bool
+    func clearOrphanedTunDNSIfJournalEmpty(dnsIP: String) async
+}
+
+public extension NetworkControlling {
+    func recoverCorruptJournalIfPresent() async -> Bool { false }
+    func clearOrphanedTunDNSIfJournalEmpty(dnsIP: String) async {}
 }
 
 /// Typed errors emitted by `MacNetworkManager` and `ProcessCommandExecutor` (`docs/03` §7.4).
@@ -189,6 +196,10 @@ public final class MacNetworkManager: NetworkControlling {
 
         let getDNSResult = try await runChecked(Self.networksetupPath, arguments: ["-getdnsservers", serviceName])
         let currentServers = SystemNetworkParsers.parseNetworksetupDNSServers(getDNSResult.stdout)
+        // Strip TUN DNS IPs so crashing without a journal never self-poisons dns-restore.json.
+        let sanitizedOriginalServers = currentServers.filter {
+            $0 != dnsIP && $0 != SessionActorConfiguration.defaultTunDNSIP
+        }
 
         let existingEntries = try await journal.loadEntries()
         let existingByService = Dictionary(
@@ -197,7 +208,7 @@ public final class MacNetworkManager: NetworkControlling {
         )
         let entry = existingByService[serviceName] ?? DnsRestoreEntry(
             serviceName: serviceName,
-            originalServers: currentServers
+            originalServers: sanitizedOriginalServers
         )
         var mergedEntries = existingEntries.filter { $0.serviceName != serviceName }
         mergedEntries.append(entry)
@@ -240,6 +251,9 @@ public final class MacNetworkManager: NetworkControlling {
             do {
                 let result = try await executor.run(Self.networksetupPath, arguments: arguments)
                 if result.exitCode == 0 {
+                    recoveredServices.insert(entry.serviceName)
+                } else if result.stderr.localizedCaseInsensitiveContains("is not a recognized network service") {
+                    // Deleted/unregistered service must be pruned so it does not brick future connections forever.
                     recoveredServices.insert(entry.serviceName)
                 } else {
                     failures.append((
@@ -323,6 +337,60 @@ public final class MacNetworkManager: NetworkControlling {
         }
     }
 
+    public func recoverCorruptJournalIfPresent() async -> Bool {
+        do {
+            _ = try await journal.loadEntries()
+            return false
+        } catch {
+            do {
+                try await journal.quarantineCorruptJournalIfPresent()
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    public func clearOrphanedTunDNSIfJournalEmpty(dnsIP: String) async {
+        guard let entries = try? await journal.loadEntries(), entries.isEmpty else {
+            return
+        }
+        guard let orderResult = try? await executor.run(Self.networksetupPath, arguments: ["-listnetworkserviceorder"]),
+              orderResult.exitCode == 0
+        else {
+            return
+        }
+
+        let serviceMap = SystemNetworkParsers.parseNetworkServiceOrder(orderResult.stdout)
+        var seenServices: Set<String> = []
+        var modified = false
+
+        for serviceName in serviceMap.values where seenServices.insert(serviceName).inserted {
+            guard let dnsResult = try? await executor.run(Self.networksetupPath, arguments: ["-getdnsservers", serviceName]),
+                  dnsResult.exitCode == 0
+            else {
+                continue
+            }
+            let currentServers = SystemNetworkParsers.parseNetworksetupDNSServers(dnsResult.stdout)
+            guard currentServers.contains(where: { $0 == dnsIP || $0 == SessionActorConfiguration.defaultTunDNSIP }) else {
+                continue
+            }
+            let remaining = currentServers.filter { $0 != dnsIP && $0 != SessionActorConfiguration.defaultTunDNSIP }
+            let args = remaining.isEmpty
+                ? ["-setdnsservers", serviceName, "Empty"]
+                : ["-setdnsservers", serviceName] + remaining
+            if let setResult = try? await executor.run(Self.networksetupPath, arguments: args),
+               setResult.exitCode == 0
+            {
+                modified = true
+            }
+        }
+
+        if modified {
+            try? await flushDNSCache()
+        }
+    }
+
     // MARK: - Helpers
 
     private func shouldApplyNetworksetupDNSForSingBox(
@@ -396,7 +464,7 @@ public final class MacNetworkManager: NetworkControlling {
             var flags: String?
             var nameservers: [String] = []
 
-            func isActiveUnscopedTunResolver(matchingDNSIP dnsIP: String) -> Bool {
+            var isUnscopedGlobalResolver: Bool {
                 if let options, options.lowercased().contains("mdns") {
                     return false
                 }
@@ -406,33 +474,40 @@ public final class MacNetworkManager: NetworkControlling {
                 if let domain, !domain.isEmpty, domain != "." {
                     return false
                 }
-                return nameservers.contains(dnsIP)
+                return true
+            }
+
+            func hasOnlyTunDNS(_ targetDNSIP: String) -> Bool {
+                !nameservers.isEmpty && nameservers.allSatisfy { $0 == targetDNSIP }
+            }
+
+            func hasNonTunDNS(_ targetDNSIP: String) -> Bool {
+                nameservers.contains { $0 != targetDNSIP }
             }
         }
 
         var inScopedSection = false
         var current: ResolverBlock?
+        var activeUnscopedBlocks: [ResolverBlock] = []
 
-        func commitCurrent() -> Bool {
+        func commitCurrent() {
             defer { current = nil }
-            guard !inScopedSection else { return false }
-            return current?.isActiveUnscopedTunResolver(matchingDNSIP: dnsIP) == true
+            guard !inScopedSection, let block = current, block.isUnscopedGlobalResolver else {
+                return
+            }
+            activeUnscopedBlocks.append(block)
         }
 
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("DNS configuration") {
-                if commitCurrent() {
-                    return true
-                }
+                commitCurrent()
                 inScopedSection = (trimmed != "DNS configuration")
                 continue
             }
 
             if trimmed.hasPrefix("resolver #") {
-                if commitCurrent() {
-                    return true
-                }
+                commitCurrent()
                 if !inScopedSection {
                     current = ResolverBlock()
                 }
@@ -462,7 +537,10 @@ public final class MacNetworkManager: NetworkControlling {
             }
         }
 
-        return commitCurrent()
+        commitCurrent()
+        let hasExactTunResolver = activeUnscopedBlocks.contains { $0.hasOnlyTunDNS(dnsIP) }
+        let hasLeakyUnscopedResolver = activeUnscopedBlocks.contains { $0.hasNonTunDNS(dnsIP) }
+        return hasExactTunResolver && !hasLeakyUnscopedResolver
     }
 
     internal static func isValidUtunName(_ name: String) -> Bool {

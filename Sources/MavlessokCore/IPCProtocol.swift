@@ -60,17 +60,20 @@ public struct HelloReply: Codable, Equatable, Sendable {
     public var protocolVersion: Int
     public var coreVersions: CoreVersions
     public var status: SessionStatus
+    public var debugLoggingEnabled: Bool?
 
     public init(
         helperVersion: String,
         protocolVersion: Int = IPCProtocolConstants.protocolVersion,
         coreVersions: CoreVersions,
-        status: SessionStatus
+        status: SessionStatus,
+        debugLoggingEnabled: Bool? = nil
     ) {
         self.helperVersion = helperVersion
         self.protocolVersion = protocolVersion
         self.coreVersions = coreVersions
         self.status = status
+        self.debugLoggingEnabled = debugLoggingEnabled
     }
 
     public enum CodingKeys: String, CodingKey {
@@ -78,6 +81,7 @@ public struct HelloReply: Codable, Equatable, Sendable {
         case protocolVersion = "protocol_version"
         case coreVersions = "core_versions"
         case status
+        case debugLoggingEnabled = "debug_logging_enabled"
     }
 }
 

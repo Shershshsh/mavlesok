@@ -32,6 +32,14 @@ public struct DiscoveredProcess: Identifiable, Equatable, Hashable, Sendable {
 /// Interface for discovering running GUI applications and background processes.
 public protocol ProcessDiscovering: Sendable {
     func listProcesses() async -> [DiscoveredProcess]
+    func listRegularAppIDs() async -> Set<String>
+}
+
+public extension ProcessDiscovering {
+    func listRegularAppIDs() async -> Set<String> {
+        let processes = await listProcesses()
+        return Set(processes.filter(\.isRegularApp).map(\.id))
+    }
 }
 
 /// Discovers running regular GUI apps via `NSWorkspace` (encoding bounded PNG icons)
@@ -132,6 +140,18 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
             backgroundNames: backgroundNames,
             selfExclusion: selfExclusion
         )
+    }
+
+    /// Lightweight query returning regular GUI app executable names without PNG icon encoding or `proc_listallpids`.
+    public func listRegularAppIDs() async -> Set<String> {
+        if let regularAppsProvider {
+            let apps = await regularAppsProvider()
+            return Set(apps.filter(\.isRegularApp).map(\.id))
+        }
+        let exclusion = selfExclusion
+        return await MainActor.run {
+            Self.collectRegularAppIDs(selfExclusion: exclusion)
+        }
     }
 
     /// Converts an `NSImage` into a bounded square PNG `Data` payload.
@@ -244,6 +264,39 @@ public final class ProcessDiscoveryService: ProcessDiscovering, Sendable {
         }
 
         return snapshots
+    }
+
+    @MainActor
+    private static func collectRegularAppIDs(selfExclusion: SelfExclusionContext) -> Set<String> {
+        let apps = NSWorkspace.shared.runningApplications
+        var result: Set<String> = []
+        result.reserveCapacity(apps.count)
+
+        for app in apps {
+            guard app.activationPolicy == .regular, !app.isTerminated else {
+                continue
+            }
+            if let excludedPID = selfExclusion.pid, app.processIdentifier == excludedPID {
+                continue
+            }
+            if let excludedBundleID = selfExclusion.bundleIdentifier,
+               app.bundleIdentifier == excludedBundleID
+            {
+                continue
+            }
+
+            let executableName = nonEmptyTrimmed(app.executableURL?.lastPathComponent)
+            let localizedName = nonEmptyTrimmed(app.localizedName)
+            guard let rawID = executableName ?? localizedName,
+                  let normalizedID = try? ProcessRuleValidator.normalizeProcess(rawID),
+                  !excludedExecutableNames.contains(normalizedID),
+                  normalizedID != selfExclusion.executableName
+            else {
+                continue
+            }
+            result.insert(normalizedID)
+        }
+        return result
     }
 
     private static func pngData(from cgImage: CGImage, pixelSize: Int) -> Data? {

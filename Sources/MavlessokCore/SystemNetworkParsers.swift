@@ -27,7 +27,7 @@ public enum SystemNetworkParsers: Sendable {
             let remainder = trimmed.dropFirst("interface:".count)
             if let iface = remainder.split(whereSeparator: \.isWhitespace).first {
                 let name = String(iface)
-                if ignoreUtun && name.hasPrefix("utun") {
+                if ignoreUtun && isVirtualInterface(name) {
                     return nil
                 }
                 return name
@@ -75,7 +75,7 @@ public enum SystemNetworkParsers: Sendable {
             }
 
             let iface = tokens[netifColumnIndex]
-            guard !iface.isEmpty, !iface.hasPrefix("utun") else {
+            guard !iface.isEmpty, !isVirtualInterface(iface) else {
                 continue
             }
             if let excluded, !excluded.isEmpty, iface == excluded {
@@ -260,6 +260,13 @@ public enum SystemNetworkParsers: Sendable {
         return name.isEmpty ? .other : .enabled(name)
     }
 
+    private static func isVirtualInterface(_ iface: String) -> Bool {
+        iface.hasPrefix("utun")
+            || iface.hasPrefix("ppp")
+            || iface.hasPrefix("ipsec")
+            || iface.hasPrefix("gpd")
+    }
+
     private static func isValidIPAddress(_ candidate: String) -> Bool {
         isValidIPv4(candidate) || isValidIPv6(candidate)
     }
@@ -276,7 +283,20 @@ public enum SystemNetworkParsers: Sendable {
         guard !candidate.isEmpty, !candidate.utf8.contains(0) else {
             return false
         }
+        let baseAddress: String
+        if let zoneIndex = candidate.firstIndex(of: "%") {
+            let zone = candidate[candidate.index(after: zoneIndex)...]
+            guard !zone.isEmpty else {
+                return false
+            }
+            baseAddress = String(candidate[..<zoneIndex])
+        } else {
+            baseAddress = candidate
+        }
+        guard !baseAddress.isEmpty else {
+            return false
+        }
         var addr6 = in6_addr()
-        return candidate.withCString { inet_pton(AF_INET6, $0, &addr6) } == 1
+        return baseAddress.withCString { inet_pton(AF_INET6, $0, &addr6) } == 1
     }
 }

@@ -11,25 +11,19 @@ private struct WindowWidthPreferenceKey: PreferenceKey {
     }
 }
 
-private enum ProfileEditorSheetTarget: Identifiable {
-    case add
-    case edit(ProfileItem)
+private enum MainWindowSheet: Identifiable {
+    case addProfile
+    case editProfile(ProfileItem)
+    case helperInstall
 
     var id: String {
         switch self {
-        case .add:
+        case .addProfile:
             return "add"
-        case .edit(let item):
+        case .editProfile(let item):
             return "edit-\(item.id.uuidString)"
-        }
-    }
-
-    var mode: ProfileEditorMode {
-        switch self {
-        case .add:
-            return .add
-        case .edit(let item):
-            return .edit(item)
+        case .helperInstall:
+            return "helper-install"
         }
     }
 }
@@ -41,9 +35,10 @@ public struct MainWindowView: View {
     private let autoStart: Bool
 
     @State private var windowWidth: CGFloat = MavlessokTheme.Layout.mainWindowDefaultSize.width
-    @State private var editorTarget: ProfileEditorSheetTarget?
-    @State private var isShowingHelperSheet = false
+    @State private var activeSheet: MainWindowSheet?
+    @State private var pendingHelperSheetAfterDismiss = false
     @State private var hasAutoPromptedHelperSheet = false
+    @State private var isExportingDiagnostics = false
     @State private var isConfirmingDeleteProfile = false
     @State private var isConfirmingResetNetwork = false
     @State private var actionErrorMessage: String?
@@ -148,14 +143,17 @@ public struct MainWindowView: View {
             }
             if viewModel.shouldPromptHelperSheet && !hasAutoPromptedHelperSheet {
                 hasAutoPromptedHelperSheet = true
-                isShowingHelperSheet = true
+                presentHelperInstallSheet()
             }
         }
         .onChange(of: viewModel.shouldPromptHelperSheet) { _, shouldPrompt in
             if shouldPrompt && !hasAutoPromptedHelperSheet {
                 hasAutoPromptedHelperSheet = true
-                isShowingHelperSheet = true
+                presentHelperInstallSheet()
             }
+        }
+        .onChange(of: viewModel.helperSheetRequestCount) { _, _ in
+            presentHelperInstallSheet()
         }
         .onReceive(
             NotificationCenter.default.publisher(
@@ -163,29 +161,30 @@ public struct MainWindowView: View {
                 object: viewModel
             )
         ) { _ in
-            isShowingHelperSheet = true
+            presentHelperInstallSheet()
         }
-        .sheet(item: $editorTarget) { target in
-            let canEditURL: Bool = {
-                switch target {
-                case .add:
-                    return true
-                case .edit(let profile):
-                    return profile.id != viewModel.selectedProfileID || viewModel.canEditSelectedProfile
-                }
-            }()
-
-            ProfileEditorSheet(mode: target.mode, canEditURL: canEditURL) { name, url in
-                switch target {
-                case .add:
-                    _ = try viewModel.addProfile(name: name, url: url)
-                case .edit(let profile):
-                    _ = try await viewModel.updateProfile(id: profile.id, name: name, url: url)
+        .sheet(
+            item: $activeSheet,
+            onDismiss: {
+                if pendingHelperSheetAfterDismiss {
+                    pendingHelperSheetAfterDismiss = false
+                    activeSheet = .helperInstall
                 }
             }
-        }
-        .sheet(isPresented: $isShowingHelperSheet) {
-            HelperInstallSheet(viewModel: viewModel)
+        ) { target in
+            switch target {
+            case .addProfile:
+                ProfileEditorSheet(mode: .add, canEditURL: true) { name, url in
+                    _ = try viewModel.addProfile(name: name, url: url)
+                }
+            case .editProfile(let profile):
+                let canEditURL = profile.id != viewModel.selectedProfileID || viewModel.canEditSelectedProfile
+                ProfileEditorSheet(mode: .edit(profile), canEditURL: canEditURL) { name, url in
+                    _ = try await viewModel.updateProfile(id: profile.id, name: name, url: url)
+                }
+            case .helperInstall:
+                HelperInstallSheet(viewModel: viewModel)
+            }
         }
         .alert("Удалить профиль?", isPresented: $isConfirmingDeleteProfile) {
             Button("Отмена", role: .cancel) {}
@@ -231,7 +230,7 @@ public struct MainWindowView: View {
             Spacer(minLength: 6)
 
             Button {
-                isShowingHelperSheet = true
+                presentHelperInstallSheet()
             } label: {
                 Image(systemName: helperStatusIcon)
             }
@@ -263,7 +262,7 @@ public struct MainWindowView: View {
                 tone: .warning,
                 systemImage: "shield.slash.fill",
                 actionTitle: "Установить",
-                onAction: { isShowingHelperSheet = true }
+                onAction: { presentHelperInstallSheet() }
             )
         } else if viewModel.needsHelperUpdate {
             MavlessokBanner(
@@ -271,7 +270,7 @@ public struct MainWindowView: View {
                 tone: .warning,
                 systemImage: "arrow.triangle.2.circlepath.circle.fill",
                 actionTitle: "Обновить",
-                onAction: { isShowingHelperSheet = true }
+                onAction: { presentHelperInstallSheet() }
             )
         } else if viewModel.isHelperInstalled && !viewModel.isHelperConnected {
             MavlessokBanner(
@@ -316,7 +315,7 @@ public struct MainWindowView: View {
                 .disabled(viewModel.isProfilePickerDisabled || viewModel.profiles.isEmpty)
 
                 Button {
-                    editorTarget = .add
+                    activeSheet = .addProfile
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -326,7 +325,7 @@ public struct MainWindowView: View {
 
                 Button {
                     if let profile = viewModel.selectedProfile {
-                        editorTarget = .edit(profile)
+                        activeSheet = .editProfile(profile)
                     }
                 } label: {
                     Image(systemName: "pencil")
@@ -355,7 +354,7 @@ public struct MainWindowView: View {
                     tone: .warning,
                     systemImage: "key.slash.fill",
                     actionTitle: "Исправить",
-                    onAction: { editorTarget = .edit(profile) }
+                    onAction: { activeSheet = .editProfile(profile) }
                 )
             }
 
@@ -363,7 +362,7 @@ public struct MainWindowView: View {
                 Button("Подключить") {
                     Task { @MainActor in
                         if !viewModel.isHelperInstalled {
-                            isShowingHelperSheet = true
+                            presentHelperInstallSheet()
                         } else {
                             await viewModel.connect()
                         }
@@ -414,12 +413,31 @@ public struct MainWindowView: View {
             }
 
             metricCell(title: "Ваш IP") {
-                Text(viewModel.externalIPDisplay)
-                    .mavlessokTabularMono(MavlessokTheme.Typography.monoMedium)
-                    .foregroundStyle(MavlessokTheme.Colors.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
+                HStack(spacing: 6) {
+                    Text(viewModel.externalIPDisplay)
+                        .mavlessokTabularMono(MavlessokTheme.Typography.monoMedium)
+                        .foregroundStyle(MavlessokTheme.Colors.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Spacer(minLength: 2)
+
+                    Button {
+                        viewModel.refreshExternalIP()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MavlessokTheme.Colors.textSecondary)
+                            .padding(4)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(viewModel.isLoadingExternalIP ? 0.4 : 1.0)
+                    .disabled(viewModel.isLoadingExternalIP)
+                    .help("Обновить IP")
+                    .accessibilityLabel("Обновить IP")
+                }
             }
 
             metricCell(title: "Сервер") {
@@ -446,8 +464,11 @@ public struct MainWindowView: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(MavlessokTheme.Colors.textSecondary)
+                            .padding(4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .opacity(viewModel.isPinging ? 0.4 : 1.0)
                     .disabled(viewModel.isPinging)
                     .help("Обновить пинг")
                     .accessibilityLabel("Обновить пинг")
@@ -501,6 +522,7 @@ public struct MainWindowView: View {
                     }
                 }
                 .buttonStyle(MavlessokActionButtonStyle(variant: .secondary))
+                .disabled(isExportingDiagnostics)
 
                 Button("Очистить") {
                     viewModel.clearLogs()
@@ -571,11 +593,13 @@ public struct MainWindowView: View {
     private var footerBar: some View {
         HStack(spacing: 10) {
             Button {
-                isShowingHelperSheet = true
+                presentHelperInstallSheet()
             } label: {
                 Text("v\(viewModel.appVersion)")
                     .mavlessokTabularMono(MavlessokTheme.Typography.monoCaption)
                     .foregroundStyle(MavlessokTheme.Colors.textMuted)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(versionTooltip)
@@ -628,15 +652,34 @@ public struct MainWindowView: View {
         }
     }
 
+    private func presentHelperInstallSheet() {
+        if activeSheet == nil {
+            activeSheet = .helperInstall
+        } else if case .helperInstall = activeSheet {
+            return
+        } else {
+            pendingHelperSheetAfterDismiss = true
+        }
+    }
+
     @MainActor
     private func exportDiagnosticsWithSavePanel() async {
+        guard !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        defer { isExportingDiagnostics = false }
+
         let panel = NSSavePanel()
         panel.title = "Экспорт диагностики"
         panel.nameFieldStringValue = "mavlessok-diagnostics.json"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
 
-        let response = await panel.begin()
+        let response: NSApplication.ModalResponse
+        if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow {
+            response = await panel.beginSheetModal(for: hostWindow)
+        } else {
+            response = await panel.begin()
+        }
         guard response == .OK, let destinationURL = panel.url else {
             return
         }

@@ -239,6 +239,34 @@ public final class BypassPingService: BypassPinging, Sendable {
     // MARK: - Physical Interface Resolution
 
     private func resolvePrimaryPhysicalInterface(forFamily family: Int32) async -> String? {
+        if family == AF_INET6 {
+            if let route6Result = try? await commandRunner.run(
+                Self.routeExecutable,
+                arguments: ["-n", "get", "-inet6", "default"],
+                timeout: commandTimeout
+            ),
+               route6Result.exitCode == 0,
+               let iface = SystemNetworkParsers.parseRouteGetDefault(route6Result.stdout, ignoreUtun: true),
+               iface != "lo0",
+               Self.isValidInterfaceName(iface)
+            {
+                return iface
+            }
+
+            if let netstat6Result = try? await commandRunner.run(
+                Self.netstatExecutable,
+                arguments: ["-rn", "-f", "inet6"],
+                timeout: commandTimeout
+            ),
+               netstat6Result.exitCode == 0,
+               let iface = Self.parseNetstatIPv6DefaultPhysicalInterface(netstat6Result.stdout),
+               iface != "lo0",
+               Self.isValidInterfaceName(iface)
+            {
+                return iface
+            }
+        }
+
         if let routeResult = try? await commandRunner.run(
             Self.routeExecutable,
             arguments: ["-n", "get", "default"],
@@ -265,20 +293,27 @@ public final class BypassPingService: BypassPinging, Sendable {
             return iface
         }
 
-        if family == AF_INET6,
-           let route6Result = try? await commandRunner.run(
-               Self.routeExecutable,
-               arguments: ["-n", "get", "-inet6", "default"],
-               timeout: commandTimeout
-           ),
-           route6Result.exitCode == 0,
-           let iface = SystemNetworkParsers.parseRouteGetDefault(route6Result.stdout, ignoreUtun: true),
-           iface != "lo0",
-           Self.isValidInterfaceName(iface)
-        {
-            return iface
-        }
+        return nil
+    }
 
+    private static func parseNetstatIPv6DefaultPhysicalInterface(_ output: String) -> String? {
+        var netifColumnIndex = 3
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            if tokens.first == "Destination" {
+                if let idx = tokens.firstIndex(of: "Netif") {
+                    netifColumnIndex = idx
+                }
+                continue
+            }
+            guard tokens.first == "default", tokens.count > netifColumnIndex else { continue }
+            let iface = tokens[netifColumnIndex]
+            if !iface.isEmpty, !iface.hasPrefix("utun"), !iface.hasPrefix("ppp"), !iface.hasPrefix("ipsec"), !iface.hasPrefix("gpd") {
+                return iface
+            }
+        }
         return nil
     }
 

@@ -6,6 +6,7 @@ public struct ProcessPickerSheet: View {
     @Bindable private var routingViewModel: RoutingViewModel
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var isSearchFocused: Bool
     @State private var selectionError: String?
 
     public init(routingViewModel: RoutingViewModel) {
@@ -48,6 +49,8 @@ public struct ProcessPickerSheet: View {
                     .textFieldStyle(.plain)
                     .font(MavlessokTheme.Typography.body)
                     .foregroundStyle(MavlessokTheme.Colors.text)
+                    .autocorrectionDisabled()
+                    .focused($isSearchFocused)
 
                 if !routingViewModel.processSearchQuery.isEmpty {
                     Button {
@@ -56,12 +59,18 @@ public struct ProcessPickerSheet: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(MavlessokTheme.Colors.textMuted)
+                            .padding(4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Очистить поиск")
                 }
             }
-            .mavlessokInputSurface()
+            .mavlessokInputSurface(isHighlighted: isSearchFocused)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                isSearchFocused = true
+            }
 
             if let selectionError {
                 MavlessokBanner(
@@ -159,8 +168,8 @@ public struct ProcessPickerSheet: View {
     private func selectProcess(_ process: DiscoveredProcess) {
         selectionError = nil
         let result = routingViewModel.addDiscoveredProcess(process)
-        if result.saveFailed {
-            selectionError = routingViewModel.lastError ?? "Не удалось сохранить правило процесса."
+        if result.saveFailed || !result.errors.isEmpty {
+            selectionError = routingViewModel.lastError ?? result.errors.first ?? "Не удалось сохранить правило процесса."
             return
         }
         dismiss()

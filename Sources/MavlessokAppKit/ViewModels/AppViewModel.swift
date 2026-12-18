@@ -239,6 +239,7 @@ public final class AppViewModel {
     public private(set) var hasPendingRules: Bool = false
     public private(set) var logs: [AppLogEntry] = []
     public private(set) var debugLoggingEnabled: Bool = false
+    public private(set) var helperSheetRequestCount: Int = 0
 
     // MARK: - Dependencies & Task Coordination
 
@@ -255,10 +256,13 @@ public final class AppViewModel {
     @ObservationIgnored public let appVersion: String
     @ObservationIgnored public let expectedHelperVersion: String
     @ObservationIgnored private let singBoxPath: String
+    @ObservationIgnored private let rulesRefreshDebounceDuration: Duration
     @ObservationIgnored private let now: @Sendable () -> Date
 
     @ObservationIgnored private var isStarted = false
     @ObservationIgnored private var hasAcceptedStatusBaseline = false
+    @ObservationIgnored private var isConnectingHello = false
+    @ObservationIgnored private var shouldRetryRussiaPackOnReady = false
     @ObservationIgnored private var metricsGeneration: UInt64 = 0
     @ObservationIgnored private var pingGeneration: UInt64 = 0
     @ObservationIgnored private var ruleSetSyncGeneration: UInt64 = 0
@@ -384,6 +388,7 @@ public final class AppViewModel {
         appVersion: String = HelperInstaller.resolveAppVersion(),
         expectedHelperVersion: String? = nil,
         singBoxPath: String? = nil,
+        rulesRefreshDebounceDuration: Duration = .milliseconds(250),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.profileStore = profileStore
@@ -400,6 +405,7 @@ public final class AppViewModel {
         self.appVersion = appVersion
         self.expectedHelperVersion = expectedHelperVersion ?? appVersion
         self.singBoxPath = singBoxPath ?? Self.resolveDefaultSingBoxPath()
+        self.rulesRefreshDebounceDuration = max(.zero, rulesRefreshDebounceDuration)
         self.now = now
 
         let resolvedRouting = routingViewModel ?? RoutingViewModel(
@@ -479,7 +485,7 @@ public final class AppViewModel {
     }
 
     public var canDisconnect: Bool {
-        phase != .disconnected && phase != .stopping
+        phase == .starting || phase == .ready || phase == .degraded
     }
 
     public var isProfilePickerDisabled: Bool {
@@ -575,10 +581,14 @@ public final class AppViewModel {
         scheduleRuleSetSync(for: routingViewModel.rules, triggerRefreshOnRequiredReady: false)
 
         if isHelperInstalled {
-            await connectAndSyncHello()
+            await connectAndSyncHello(maxAttempts: 5, retryDelay: .milliseconds(200))
         } else {
             appendLog(level: .warn, message: "Системный помощник не установлен.")
         }
+    }
+
+    public func requestHelperSheetPresentation() {
+        helperSheetRequestCount &+= 1
     }
 
     public func stop() {
@@ -600,6 +610,8 @@ public final class AppViewModel {
     }
 
     public func reconnectHelper() async throws {
+        isConnectingHello = true
+        defer { isConnectingHello = false }
         resetStatusRevisionTracking()
         try await helperClient.reconnect()
         let reply = try await helperClient.hello(appVersion: appVersion)
@@ -629,13 +641,13 @@ public final class AppViewModel {
             refreshHelperInstallStatus()
             appendLog(level: .success, message: "Системный помощник установлен.")
             resetStatusRevisionTracking()
-            await connectAndSyncHello()
+            await connectAndSyncHello(maxAttempts: 15, retryDelay: .milliseconds(200))
         } catch HelperInstallerError.userCancelled {
             appendLog(level: .info, message: "Установка системного помощника отменена пользователем.")
             refreshHelperInstallStatus()
             if isHelperInstalled {
                 resetStatusRevisionTracking()
-                await connectAndSyncHello()
+                await connectAndSyncHello(maxAttempts: 5, retryDelay: .milliseconds(200))
             }
         } catch {
             helperInstallError = error.localizedDescription
@@ -643,7 +655,7 @@ public final class AppViewModel {
             refreshHelperInstallStatus()
             if isHelperInstalled {
                 resetStatusRevisionTracking()
-                await connectAndSyncHello()
+                await connectAndSyncHello(maxAttempts: 5, retryDelay: .milliseconds(200))
             }
         }
     }
@@ -675,11 +687,16 @@ public final class AppViewModel {
             refreshHelperInstallStatus()
             if isHelperInstalled {
                 resetStatusRevisionTracking()
-                await connectAndSyncHello()
+                await connectAndSyncHello(maxAttempts: 5, retryDelay: .milliseconds(200))
             }
         } catch {
             helperInstallError = error.localizedDescription
             appendLog(level: .error, message: "Ошибка удаления помощника: \(error.localizedDescription)")
+            refreshHelperInstallStatus()
+            if isHelperInstalled {
+                resetStatusRevisionTracking()
+                await connectAndSyncHello(maxAttempts: 5, retryDelay: .milliseconds(200))
+            }
         }
     }
 
@@ -764,11 +781,18 @@ public final class AppViewModel {
         guard selectedProfileID != previousID else { return }
         invalidateConnectionMetrics(clearValues: true)
 
-        if (phase == .ready || phase == .degraded),
-           let nextProfile = selectedProfile,
-           !nextProfile.url.isEmpty
-        {
-            await replaceSession(with: nextProfile)
+        if phase == .ready || phase == .degraded {
+            if let nextProfile = selectedProfile {
+                if !nextProfile.url.isEmpty {
+                    await replaceSession(with: nextProfile)
+                } else {
+                    let reason = secretError(for: nextProfile.id) ?? "Ссылка профиля «\(nextProfile.name)» недоступна в Keychain."
+                    appendLog(level: .error, message: reason)
+                    await disconnect()
+                }
+            } else {
+                await disconnect()
+            }
         }
     }
 
@@ -833,6 +857,8 @@ public final class AppViewModel {
         hasPendingRules = false
         pendingRequiredTags.removeAll()
 
+        _ = await ensureHelperConnectedIfInstalled()
+
         do {
             let result = try await helperClient.disconnectSession()
             applySessionStatus(result.status)
@@ -845,10 +871,23 @@ public final class AppViewModel {
     }
 
     public func resetNetwork() async {
+        let shouldLockAction = (phase == .disconnected || phase == .failed)
+        if shouldLockAction {
+            guard !isActionInFlight else { return }
+            isActionInFlight = true
+        }
+        defer {
+            if shouldLockAction {
+                isActionInFlight = false
+            }
+        }
+
         sessionCommandGeneration &+= 1
         invalidateConnectionMetrics(clearValues: true)
         hasPendingRules = false
         pendingRequiredTags.removeAll()
+
+        _ = await ensureHelperConnectedIfInstalled()
 
         do {
             let result = try await helperClient.resetNetwork()
@@ -878,6 +917,17 @@ public final class AppViewModel {
         )
     }
 
+    public func refreshExternalIP() {
+        guard phase == .ready || phase == .degraded else {
+            return
+        }
+        startExternalIPFetch(
+            expectedSessionID: status.sessionID,
+            expectedProfileID: selectedProfile?.id,
+            expectedMetricsGeneration: metricsGeneration
+        )
+    }
+
     // MARK: - Debug Logging & Diagnostics
 
     public func setDebugLoggingEnabled(_ enabled: Bool) async {
@@ -897,6 +947,9 @@ public final class AppViewModel {
             return
         }
 
+        _ = await ensureHelperConnectedIfInstalled()
+
+        let stateLabel = enabled ? "включены" : "выключены"
         if isHelperConnected || isHelperInstalled {
             do {
                 _ = try await helperClient.setDebugLogging(enabled)
@@ -904,17 +957,22 @@ public final class AppViewModel {
                 appendLog(level: .warn, message: "Маркер дебаг-логов обновлён локально; помощник недоступен: \(error.localizedDescription)")
                 return
             }
+            appendLog(
+                level: .info,
+                message: "Дебаг-логи \(stateLabel)."
+            )
+            return
         }
 
-        let stateLabel = enabled ? "включены" : "выключены"
         appendLog(
-            level: .warn,
-            message: "Дебаг-логи \(stateLabel). Изменение полностью вступит в силу после перезапуска."
+            level: .info,
+            message: "Дебаг-логи \(stateLabel) локально."
         )
     }
 
     public func exportDiagnostics() async throws -> Data {
         var events: [DiagnosticEvent] = []
+        _ = await ensureHelperConnectedIfInstalled()
         var helperReachable = isHelperConnected
 
         do {
@@ -986,6 +1044,11 @@ public final class AppViewModel {
 
         logStatusTransition(from: previousStatus, to: incoming)
 
+        if isActiveProfileXray {
+            hasPendingRules = false
+            pendingRequiredTags.removeAll()
+        }
+
         let enteredReady = incoming.phase == .ready
             && (previousStatus.phase != .ready || lastReadySessionID != incoming.sessionID)
         let sessionChangedWhileOperational = incoming.sessionID != previousStatus.sessionID
@@ -994,10 +1057,15 @@ public final class AppViewModel {
         if enteredReady || sessionChangedWhileOperational {
             lastReadySessionID = incoming.sessionID
             startConnectionMetrics()
+            if enteredReady && shouldRetryRussiaPackOnReady {
+                shouldRetryRussiaPackOnReady = false
+                startBackgroundRussiaPackSync()
+            }
         } else if incoming.phase == .disconnected || incoming.phase == .failed || incoming.phase == .stopping {
             if incoming.phase == .disconnected || incoming.phase == .failed {
                 lastReadySessionID = nil
                 hasPendingRules = false
+                pendingRequiredTags.removeAll()
             }
             invalidateConnectionMetrics(clearValues: incoming.phase == .disconnected || incoming.phase == .failed)
         }
@@ -1005,14 +1073,44 @@ public final class AppViewModel {
 
     // MARK: - Private Helper Sync & Event Streams
 
-    private func connectAndSyncHello() async {
-        do {
-            try await helperClient.connectSocket()
-            let reply = try await helperClient.hello(appVersion: appVersion)
-            applyHelloReply(reply)
-        } catch {
-            isHelperConnected = false
-            appendLog(level: .warn, message: "Не удалось подключиться к помощнику: \(error.localizedDescription)")
+    private func ensureHelperConnectedIfInstalled() async -> Bool {
+        refreshHelperInstallStatus()
+        guard isHelperInstalled else { return false }
+        if isHelperConnected { return true }
+        await connectAndSyncHello(maxAttempts: 3, retryDelay: .milliseconds(150))
+        return isHelperConnected
+    }
+
+    private func connectAndSyncHello(
+        maxAttempts: Int = 1,
+        retryDelay: Duration = .milliseconds(200)
+    ) async {
+        isConnectingHello = true
+        defer { isConnectingHello = false }
+
+        let attempts = max(1, maxAttempts)
+        var lastError: Error?
+
+        for attempt in 0..<attempts {
+            guard !Task.isCancelled else { return }
+            do {
+                try await helperClient.connectSocket()
+                let reply = try await helperClient.hello(appVersion: appVersion)
+                applyHelloReply(reply)
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                lastError = error
+                if attempt + 1 < attempts {
+                    try? await Task.sleep(for: retryDelay)
+                }
+            }
+        }
+
+        isHelperConnected = false
+        if let lastError {
+            appendLog(level: .warn, message: "Не удалось подключиться к помощнику: \(lastError.localizedDescription)")
         }
     }
 
@@ -1021,6 +1119,9 @@ public final class AppViewModel {
         helperVersion = reply.helperVersion
         coreVersions = reply.coreVersions
         needsHelperUpdate = (reply.helperVersion != expectedHelperVersion)
+        if let remoteDebug = reply.debugLoggingEnabled {
+            debugLoggingEnabled = remoteDebug
+        }
 
         if needsHelperUpdate {
             appendLog(
@@ -1069,8 +1170,10 @@ public final class AppViewModel {
                 self.isHelperConnected = connected
                 if !connected {
                     sawDisconnect = true
+                    self.invalidateConnectionMetrics(clearValues: true)
                 } else if sawDisconnect {
                     sawDisconnect = false
+                    guard !self.isConnectingHello else { continue }
                     self.resetStatusRevisionTracking()
                     if let reply = try? await self.helperClient.hello(appVersion: self.appVersion) {
                         self.applyHelloReply(reply)
@@ -1104,8 +1207,17 @@ public final class AppViewModel {
         let commandGen = sessionCommandGeneration
         defer { isActionInFlight = false }
 
+        hasPendingRules = false
+        pendingRequiredTags.removeAll()
+        taskRegistry.setRulesRefreshTask(nil)
+        taskRegistry.setRuleSetSyncTask(nil)
         invalidateConnectionMetrics(clearValues: true)
         ensureRussiaPackBaseIfPossible()
+
+        if !isHelperConnected {
+            _ = await ensureHelperConnectedIfInstalled()
+        }
+        guard sessionCommandGeneration == commandGen else { return }
 
         do {
             let result = try await helperClient.connectSession(
@@ -1138,8 +1250,12 @@ public final class AppViewModel {
             return
         }
 
-        // Send `refresh` to the helper FIRST, then run `.srs` sync so background completion cleanly triggers follow-up `refresh`.
+        // Coalesce rapid edits/toggles before tearing down & rebuilding the tunnel; immediately send `refresh` afterward.
+        let debounceDelay = rulesRefreshDebounceDuration
         let task = Task<Void, Never> { @MainActor [weak self] in
+            if debounceDelay > .zero {
+                try? await Task.sleep(for: debounceDelay)
+            }
             guard let self, !Task.isCancelled, self.rulesRefreshGeneration == refreshGen else { return }
             do {
                 let result = try await self.helperClient.refreshSession(
@@ -1178,6 +1294,10 @@ public final class AppViewModel {
             return
         }
         await helperClient.notifyNetworkChange(reason)
+        if phase == .ready {
+            refreshExternalIP()
+            refreshPing()
+        }
     }
 
     // MARK: - Background RussiaPack & .srs Synchronization
@@ -1198,9 +1318,11 @@ public final class AppViewModel {
         let task = Task<Void, Never> { @MainActor [weak self] in
             do {
                 try await sync.updateFromRemote(in: dataDir)
+                self?.shouldRetryRussiaPackOnReady = false
             } catch is CancellationError {
                 return
             } catch {
+                self?.shouldRetryRussiaPackOnReady = true
                 self?.appendLog(
                     level: .warn,
                     message: "Фоновое обновление Russia Pack не удалось: \(error.localizedDescription)"
@@ -1341,23 +1463,11 @@ public final class AppViewModel {
         let profileURL = selectedProfile?.url
         let gen = metricsGeneration
 
-        isLoadingExternalIP = true
-        let ipService = externalIPService
-        let ipTask = Task<Void, Never> { @MainActor [weak self] in
-            let fetchedIP = await ipService.fetchCurrentIP()
-            guard !Task.isCancelled,
-                  let self,
-                  self.metricsGeneration == gen,
-                  self.status.sessionID == expectedSessionID,
-                  self.selectedProfile?.id == expectedProfileID,
-                  (self.status.phase == .ready || self.status.phase == .degraded)
-            else {
-                return
-            }
-            self.externalIP = fetchedIP
-            self.isLoadingExternalIP = false
-        }
-        taskRegistry.setExternalIPTask(ipTask)
+        startExternalIPFetch(
+            expectedSessionID: expectedSessionID,
+            expectedProfileID: expectedProfileID,
+            expectedMetricsGeneration: gen
+        )
 
         if let profileURL, !profileURL.isEmpty, let expectedProfileID {
             startPingProbe(
@@ -1370,6 +1480,30 @@ public final class AppViewModel {
             pingMillis = nil
             isPinging = false
         }
+    }
+
+    private func startExternalIPFetch(
+        expectedSessionID: UInt64,
+        expectedProfileID: UUID?,
+        expectedMetricsGeneration: UInt64
+    ) {
+        isLoadingExternalIP = true
+        let ipService = externalIPService
+        let ipTask = Task<Void, Never> { @MainActor [weak self] in
+            let fetchedIP = await ipService.fetchCurrentIP()
+            guard !Task.isCancelled,
+                  let self,
+                  self.metricsGeneration == expectedMetricsGeneration,
+                  self.status.sessionID == expectedSessionID,
+                  self.selectedProfile?.id == expectedProfileID,
+                  (self.status.phase == .ready || self.status.phase == .degraded)
+            else {
+                return
+            }
+            self.externalIP = fetchedIP
+            self.isLoadingExternalIP = false
+        }
+        taskRegistry.setExternalIPTask(ipTask)
     }
 
     private func startPingProbe(

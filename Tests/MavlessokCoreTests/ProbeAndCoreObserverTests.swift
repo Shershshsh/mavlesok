@@ -332,6 +332,37 @@ struct ProbeAndCoreObserverTests {
         #expect(retained.last?.metadata.host == "host260.example.com")
     }
 
+    @Test("XrayAccessLogParser correlates sniffed detour hosts onto IP accepted lines and ignores block")
+    func xrayAccessLogParserDetourHostCorrelationAndBlockFiltering() {
+        var parser = XrayAccessLogParser()
+        let base = Date(timeIntervalSince1970: 1_765_400_000)
+
+        // Detour log precedes accepted IP-only log and is consumed once.
+        let detourLine = "2026/12/11 00:34:41.000000 [Info] [101] app/dispatcher: taking detour [proxy] for [tcp:cdn.example.com:443]"
+        #expect(parser.observeLine(detourLine, now: base) == nil)
+
+        let acceptedIP = "2026/12/11 00:34:41.100000 from tcp:172.28.240.1:50001 accepted tcp:93.184.216.34:443 [tun-in -> proxy]"
+        let correlated = parser.observeLine(acceptedIP, now: base.addingTimeInterval(0.1))
+        #expect(correlated?.metadata.host == "cdn.example.com")
+        #expect(correlated?.metadata.destinationIP == "93.184.216.34")
+        #expect(correlated?.chains == ["proxy"])
+
+        // Second matching IP-only line does not reuse consumed detour host.
+        let secondIP = parser.observeLine(acceptedIP, now: base.addingTimeInterval(0.2))
+        #expect(secondIP?.metadata.host == "")
+        #expect(secondIP?.metadata.destinationIP == "93.184.216.34")
+
+        // Expired detour (>5s TTL) is not attached.
+        let staleDetour = "2026/12/11 00:34:42.000000 [Info] [102] app/dispatcher: taking detour [proxy] for [tcp:stale.example.com:443]"
+        #expect(parser.observeLine(staleDetour, now: base.addingTimeInterval(1.0)) == nil)
+        let afterTTL = parser.observeLine(acceptedIP, now: base.addingTimeInterval(7.0))
+        #expect(afterTTL?.metadata.host == "")
+
+        // Blocked traffic is dropped from monitor snapshots.
+        let blocked = "2026/12/11 00:34:48.000000 from tcp:172.28.240.1:50003 accepted tcp:ads.example.com:443 [tun-in -> block]"
+        #expect(parser.observeLine(blocked, now: base.addingTimeInterval(7.5)) == nil)
+    }
+
     // MARK: - Tier 2: Live Non-TUN Core Signals & 220ms TLS Sniff
 
     @Test("Tier 2: live sing-box non-TUN starts with ready signal < 5s and exits cleanly on SIGTERM")

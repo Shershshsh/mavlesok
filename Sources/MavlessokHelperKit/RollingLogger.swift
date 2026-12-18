@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MavlessokCore
+import os
 
 /// Severity level for entries written by `RollingLogger`.
 public enum LogLevel: String, Codable, CaseIterable, Sendable {
@@ -26,7 +27,11 @@ public actor RollingLogger {
     public nonisolated let prefix: String
     public nonisolated let maxBytes: UInt64
     public nonisolated let maxDebugFiles: Int
-    public nonisolated let isDebugEnabled: Bool
+
+    private nonisolated let debugStateLock: OSAllocatedUnfairLock<Bool>
+    public nonisolated var isDebugEnabled: Bool {
+        debugStateLock.withLock { $0 }
+    }
 
     private var activeFileURL: URL
     private var fileDescriptor: Int32 = -1
@@ -48,7 +53,7 @@ public actor RollingLogger {
 
         let markerURL = Self.debugMarkerURL(in: logsDirectory)
         let debugEnabled = FileManager.default.fileExists(atPath: markerURL.path)
-        self.isDebugEnabled = debugEnabled
+        self.debugStateLock = OSAllocatedUnfairLock(initialState: debugEnabled)
 
         if debugEnabled {
             Self.pruneDebugLogs(
@@ -104,7 +109,21 @@ public actor RollingLogger {
         log(level: .debug, message: "[session=\(sessionID) \(core.rawValue)] \(line)")
     }
 
-    /// Creates or removes `<logsDirectory>/debug.enabled`, which takes effect on the next `RollingLogger` startup.
+    /// Dynamically toggles debug logging on disk and immediately rotates the active log file.
+    public func setDebugEnabled(_ enabled: Bool) throws {
+        try Self.setDebugMarker(enabled: enabled, in: logsDirectory)
+        let previous = debugStateLock.withLock { current -> Bool in
+            let old = current
+            current = enabled
+            return old
+        }
+        if previous != enabled || fileDescriptor < 0 {
+            rotateActiveFile()
+        }
+        log(level: .info, message: "Debug logging \(enabled ? "enabled" : "disabled") (live).")
+    }
+
+    /// Creates or removes `<logsDirectory>/debug.enabled`, normalizing permissions to `0644`.
     public static func setDebugMarker(enabled: Bool, in logsDirectory: URL) throws {
         try FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
         let markerURL = debugMarkerURL(in: logsDirectory)
@@ -112,6 +131,7 @@ public actor RollingLogger {
             if !FileManager.default.fileExists(atPath: markerURL.path) {
                 try Data().write(to: markerURL, options: .atomic)
             }
+            _ = Darwin.chmod(markerURL.path, 0o644)
         } else if FileManager.default.fileExists(atPath: markerURL.path) {
             try FileManager.default.removeItem(at: markerURL)
         }
@@ -189,7 +209,11 @@ public actor RollingLogger {
     }
 
     private static func openAppendDescriptor(at url: URL) -> Int32 {
-        Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        if fd >= 0 {
+            _ = Darwin.fchmod(fd, 0o644)
+        }
+        return fd
     }
 
     private static func fileSize(of fd: Int32) -> UInt64 {

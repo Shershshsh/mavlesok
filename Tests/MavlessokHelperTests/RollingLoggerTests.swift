@@ -289,4 +289,42 @@ struct RollingLoggerTests {
             .filter { $0.lastPathComponent.hasPrefix("mavlessok-helper_debug_") && $0.pathExtension == "log" }
         #expect(debugFiles.count == 3)
     }
+
+    @Test("setDebugEnabled toggles debug.enabled and rotates log target at runtime with 0644 permissions")
+    func setDebugEnabledRuntimeSwitchAndFilePermissions() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logger = RollingLogger(logsDirectory: dir)
+        #expect(logger.isDebugEnabled == false)
+        await logger.log(level: .info, message: "before-debug")
+
+        let latestURL = dir.appendingPathComponent("mavlessok-helper_latest.log")
+        #expect(await logger.currentLogFileURL == latestURL)
+        var latestStat = stat()
+        #expect(Darwin.lstat(latestURL.path, &latestStat) == 0)
+        #expect((latestStat.st_mode & 0o777) == 0o644)
+
+        try await logger.setDebugEnabled(true)
+        #expect(logger.isDebugEnabled == true)
+        let markerURL = dir.appendingPathComponent("debug.enabled")
+        var markerStat = stat()
+        #expect(Darwin.lstat(markerURL.path, &markerStat) == 0)
+        #expect((markerStat.st_mode & 0o777) == 0o644)
+
+        let debugURL = await logger.currentLogFileURL
+        #expect(debugURL.lastPathComponent.hasPrefix("mavlessok-helper_debug_"))
+        await logger.logCoreLine(sessionID: 1, core: .xray, line: "runtime-debug-line")
+        var debugStat = stat()
+        #expect(Darwin.lstat(debugURL.path, &debugStat) == 0)
+        #expect((debugStat.st_mode & 0o777) == 0o644)
+        #expect((try String(contentsOf: debugURL, encoding: .utf8)).contains("runtime-debug-line"))
+
+        try await logger.setDebugEnabled(false)
+        #expect(logger.isDebugEnabled == false)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+        #expect(await logger.currentLogFileURL == latestURL)
+        await logger.log(level: .info, message: "after-debug")
+        #expect((try String(contentsOf: latestURL, encoding: .utf8)).contains("after-debug"))
+    }
 }

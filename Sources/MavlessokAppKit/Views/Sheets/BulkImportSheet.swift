@@ -75,6 +75,7 @@ public struct BulkImportSheet: View {
                 TextEditor(text: $rawText)
                     .font(MavlessokTheme.Typography.monoBody)
                     .foregroundStyle(MavlessokTheme.Colors.text)
+                    .autocorrectionDisabled()
                     .scrollContentBackground(.hidden)
                     .padding(6)
 
@@ -124,6 +125,9 @@ public struct BulkImportSheet: View {
         .frame(width: 440)
         .background(MavlessokTheme.Colors.bgElevated)
         .preferredColorScheme(.dark)
+        .onDisappear {
+            routingViewModel.clearError()
+        }
     }
 
     private func submitImport() {

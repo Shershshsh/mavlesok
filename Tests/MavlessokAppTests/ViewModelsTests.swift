@@ -1363,7 +1363,7 @@ struct ViewModelsTests {
         #expect(appVM.debugLoggingEnabled)
         #expect(FileManager.default.fileExists(atPath: markerURL.path))
         #expect(helper.debugLoggingCalls == [true])
-        #expect(appVM.logs.last?.message.contains("после перезапуска") == true)
+        #expect(appVM.logs.last?.message.contains("Дебаг-логи включены.") == true)
 
         await appVM.setDebugLoggingEnabled(false)
         #expect(!appVM.debugLoggingEnabled)
@@ -1817,11 +1817,171 @@ struct ViewModelsTests {
         #expect(helper.connectCalls.last?.url == updatedURL)
     }
 
+    @Test("Round 3: MonitorViewModel resets on .failed, drops stale pollOnce across sessionID change, and flags .app/Contents/ as regular")
+    func round3MonitorFailedResetStaleSessionAndAppBundleDetection() async throws {
+        // 1. Stale pollOnce returning for sessionID=1 after switching to sessionID=2 must be discarded, and .failed clears data.
+        let gate = AsyncGate()
+        let pollStarted = AsyncGate()
+        let helper = RaceMockHelperController(onFetchConnections: {
+            pollStarted.open()
+            await gate.wait()
+            return [
+                ConnectionSnapshot(
+                    id: "stale-conn",
+                    startDate: Date(),
+                    upload: 100,
+                    download: 200,
+                    chains: ["proxy"],
+                    rule: "rule",
+                    metadata: ConnectionMetadata(
+                        network: "tcp",
+                        host: "stale.example.com",
+                        destinationIP: "198.51.100.99",
+                        destinationPort: 443,
+                        processPath: "/Applications/Safari.app/Contents/MacOS/Safari"
+                    )
+                )
+            ]
+        })
+
+        let monitor = MonitorViewModel(helperClient: helper)
+        monitor.handleSessionStatus(SessionStatus(sessionID: 1, revision: 1, phase: .ready, stage: .verifiedDNS))
+        let stalePoll = Task { @MainActor in
+            await monitor.pollOnce()
+        }
+        await pollStarted.wait()
+
+        // Session restarts with sessionID = 2 while pollOnce is suspended.
+        monitor.handleSessionStatus(SessionStatus(sessionID: 2, revision: 2, phase: .ready, stage: .verifiedDNS))
+        gate.open()
+        await stalePoll.value
+        #expect(monitor.connections.isEmpty)
+        #expect(monitor.observedProcesses.isEmpty)
+
+        // Populate sessionID=2 via normal mock and verify .app/Contents/ regular-app detection + .failed reset.
+        let liveHelper = MockHelperController()
+        liveHelper.enqueueConnections([
+            [
+                makeSnapshot(
+                    host: "app.example.com",
+                    processPath: "/Applications/CustomHelperBrowser.app/Contents/MacOS/CustomHelperBrowser"
+                )
+            ]
+        ])
+        let liveMonitor = MonitorViewModel(helperClient: liveHelper)
+        liveMonitor.handleSessionStatus(SessionStatus(sessionID: 2, revision: 1, phase: .ready, stage: .verifiedDNS))
+        await liveMonitor.pollOnce()
+        #expect(liveMonitor.connections.count == 1)
+        #expect(liveMonitor.connections.first?.isRegularApp == true)
+        #expect(liveMonitor.observedProcesses == ["CustomHelperBrowser"])
+
+        liveMonitor.handleSessionStatus(
+            SessionStatus(sessionID: 2, revision: 2, phase: .failed, stage: .coreExit, detail: "boom")
+        )
+        #expect(liveMonitor.connections.isEmpty)
+        #expect(liveMonitor.observedProcesses.isEmpty)
+        #expect(liveMonitor.isHelperReachable == true)
+    }
+
+    @Test("Round 3: AppViewModel debounces rapid routing edits, guards canDisconnect on .failed, disconnects on broken secret select, and counts helper sheets")
+    func round3AppViewModelDebounceCanDisconnectBrokenSecretAndHelperSheet() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let helper = MockHelperController()
+        helper.setConnectHandler { _, current in
+            IPCCommandResult(
+                ok: true,
+                status: SessionStatus(
+                    sessionID: current.sessionID + 1,
+                    revision: current.revision + 1,
+                    phase: .ready,
+                    stage: .verifiedDNS
+                ),
+                message: nil
+            )
+        }
+        let appVM = makeAppViewModel(
+            root: root,
+            helper: helper,
+            rulesRefreshDebounceDuration: .milliseconds(90)
+        )
+        _ = try appVM.addProfile(name: "Main", url: Self.sampleVLESSURL)
+        await appVM.start()
+        defer { appVM.stop(); helper.finishStreams() }
+
+        // 1. helperSheetRequestCount increments when requested.
+        let initialSheetRequests = appVM.helperSheetRequestCount
+        appVM.requestHelperSheetPresentation()
+        #expect(appVM.helperSheetRequestCount == initialSheetRequests + 1)
+
+        // 2. Connect -> canDisconnect is true on .starting/.ready/.degraded and false on .failed/.disconnected.
+        await appVM.connect()
+        #expect(appVM.phase == .ready)
+        #expect(appVM.canDisconnect)
+
+        // Rapid routing edits coalesce into one refreshSession call.
+        #expect(appVM.routingViewModel.addDomain("one.example.com").added == ["one.example.com"])
+        #expect(appVM.routingViewModel.addDomain("two.example.com").added == ["two.example.com"])
+        #expect(appVM.routingViewModel.addDomain("three.example.com").added == ["three.example.com"])
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(helper.refreshCalls.count == 1)
+
+        // .failed -> canDisconnect is false.
+        helper.emitPush(.sessionStatus(SessionStatus(sessionID: 1, revision: 99, phase: .failed, stage: .coreExit, detail: "err")))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(appVM.phase == .failed)
+        #expect(!appVM.canDisconnect)
+
+        // 3. Selecting a profile whose Keychain secret is missing while connected disconnects instead of replacing.
+        let brokenRoot = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: brokenRoot) }
+        let secretStore = InMemorySecretStore()
+        let dataDir = brokenRoot.appendingPathComponent("data", isDirectory: true)
+        let seedStore = ProfileStore(
+            metadataURL: dataDir.appendingPathComponent("profiles-meta.json"),
+            secretStore: secretStore
+        )
+        let pValid = try seedStore.addProfile(name: "Valid", url: Self.sampleVLESSURL)
+        let pBroken = try seedStore.addProfile(name: "Broken", url: Self.sampleHy2URL)
+        try seedStore.selectProfile(id: pValid.id)
+        try secretStore.deleteURL(for: pBroken.id)
+
+        let helper2 = MockHelperController()
+        helper2.setConnectHandler { _, current in
+            IPCCommandResult(
+                ok: true,
+                status: SessionStatus(
+                    sessionID: current.sessionID + 1,
+                    revision: current.revision + 1,
+                    phase: .ready,
+                    stage: .verifiedDNS
+                ),
+                message: nil
+            )
+        }
+        let appVM2 = makeAppViewModel(
+            root: brokenRoot,
+            helper: helper2,
+            secretStore: secretStore
+        )
+        await appVM2.start()
+        defer { appVM2.stop(); helper2.finishStreams() }
+        #expect(appVM2.selectedProfileID == pValid.id)
+
+        await appVM2.connect()
+        #expect(appVM2.phase == .ready)
+        await appVM2.selectProfile(id: pBroken.id)
+        #expect(helper2.disconnectCount == 1)
+        #expect(helper2.connectCalls.count == 1)
+    }
+
     // MARK: - Helper Factory
 
     private func makeAppViewModel(
         root: URL,
         helper: any HelperControlling,
+        secretStore: any SecretStore = InMemorySecretStore(),
         externalIPService: any ExternalIPFetching = MockExternalIPFetcher { "198.51.100.42" },
         bypassPingService: any BypassPinging = MockBypassPinger { _ in 18 },
         processDiscovery: any ProcessDiscovering = MockProcessDiscoverer(),
@@ -1829,13 +1989,14 @@ struct ViewModelsTests {
         russiaPackSync: any RussiaPackSyncing = MockRussiaPackSync(),
         ruleSetSync: any RuleSetSyncing = MockRuleSetSync(),
         helperInstaller: any HelperInstalling = MockHelperInstallerService(installed: true),
-        appVersion: String = "1.2.9"
+        appVersion: String = "1.2.9",
+        rulesRefreshDebounceDuration: Duration = .zero
     ) -> AppViewModel {
         let dataDir = root.appendingPathComponent("data", isDirectory: true)
         let logsDir = root.appendingPathComponent("logs", isDirectory: true)
         let profileStore = ProfileStore(
             metadataURL: dataDir.appendingPathComponent("profiles-meta.json"),
-            secretStore: InMemorySecretStore()
+            secretStore: secretStore
         )
         let routingVM = RoutingViewModel(
             rulesFileURL: dataDir.appendingPathComponent("routing.json"),
@@ -1861,7 +2022,8 @@ struct ViewModelsTests {
             dataDirectoryURL: dataDir,
             logsDirectoryURL: logsDir,
             appVersion: appVersion,
-            singBoxPath: "/usr/bin/true"
+            singBoxPath: "/usr/bin/true",
+            rulesRefreshDebounceDuration: rulesRefreshDebounceDuration
         )
     }
 }

@@ -370,6 +370,71 @@ struct ViewsAndThemeTests {
         hosting.removeFromSuperview()
     }
 
+    @Test("Round 3: PasteInterceptingNSTextField is editable/selectable/enabled, disables smart substitutions, and Undo monitor ignores CapsLock")
+    @MainActor
+    func round3DomainInputEditabilityAndUndoMonitorCapsLock() throws {
+        let field = PasteInterceptingNSTextField()
+        #expect(field.isEditable == true)
+        #expect(field.isSelectable == true)
+        #expect(field.isEnabled == true)
+
+        let cell = try #require(field.cell as? NSTextFieldCell)
+        let editor = try #require(cell.fieldEditor(for: field))
+        #expect(editor.isAutomaticQuoteSubstitutionEnabled == false)
+        #expect(editor.isAutomaticDashSubstitutionEnabled == false)
+        #expect(editor.isAutomaticSpellingCorrectionEnabled == false)
+        #expect(editor.isContinuousSpellCheckingEnabled == false)
+        #expect(editor.isAutomaticTextReplacementEnabled == false)
+
+        let capsUndoEvent = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .capsLock],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "z",
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                keyCode: 6
+            )
+        )
+        #expect(RoutingUndoRedoMonitor.undoRedoDirection(for: capsUndoEvent) == false)
+
+        let capsRedoEvent = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift, .capsLock],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "Z",
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                keyCode: 6
+            )
+        )
+        #expect(RoutingUndoRedoMonitor.undoRedoDirection(for: capsRedoEvent) == true)
+
+        let optionUndoEvent = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .option],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "z",
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                keyCode: 6
+            )
+        )
+        #expect(RoutingUndoRedoMonitor.undoRedoDirection(for: optionUndoEvent) == nil)
+    }
+
     @MainActor
     private func maxSubtreeRightEdge(in view: NSView, relativeTo root: NSView? = nil) -> CGFloat {
         let originRoot = root ?? view

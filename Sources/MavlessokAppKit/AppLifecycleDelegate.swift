@@ -231,6 +231,7 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
     private let installsStatusItem: Bool
     private let autoStartsViewModel: Bool
     private var statusMenu: NSMenu?
+    private var isStatusMenuOpen = false
     private let observationTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     public init(
@@ -329,16 +330,35 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
         }
     }
 
+    public func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusMenu {
+            isStatusMenuOpen = true
+        }
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        if menu === statusMenu {
+            isStatusMenuOpen = false
+            syncStatusBarUI()
+        }
+    }
+
     // MARK: - Window Presentation
 
     public func showMainWindow() {
         let window = ensureMainWindow()
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         window.makeKeyAndOrderFront(nil)
         activateAppIfRunning()
     }
 
     public func openConnectionMonitor() {
         let window = ensureMonitorWindow()
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         window.makeKeyAndOrderFront(nil)
         appViewModel.monitorViewModel.startPolling()
         activateAppIfRunning()
@@ -346,6 +366,7 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
 
     public func presentHelperInstallSheet() {
         showMainWindow()
+        appViewModel.requestHelperSheetPresentation()
         NotificationCenter.default.post(
             name: MavlessokAppNotifications.presentHelperSheet,
             object: appViewModel
@@ -628,7 +649,7 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
             button.imagePosition = .imageOnly
             button.toolTip = descriptor.statusTitle
         }
-        if let statusMenu {
+        if let statusMenu, !isStatusMenuOpen {
             populateStatusBarMenu(statusMenu, descriptor: descriptor)
         }
     }
@@ -801,12 +822,14 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
         activateAppIfRunning()
         let alert = NSAlert()
         alert.alertStyle = .warning
+        alert.window.appearance = NSAppearance(named: .darkAqua)
         alert.messageText = "Сбросить сетевые настройки?"
         alert.informativeText = "Активное подключение будет остановлено, системный DNS восстановлен к исходным параметрам и сброшен DNS-кэш."
-        alert.addButton(withTitle: "Сбросить")
         alert.addButton(withTitle: "Отмена")
+        let confirmButton = alert.addButton(withTitle: "Сбросить")
+        confirmButton.hasDestructiveAction = true
 
-        if alert.runModal() == .alertFirstButtonReturn {
+        if alert.runModal() == .alertSecondButtonReturn {
             Task { @MainActor [weak self] in
                 await self?.appViewModel.resetNetwork()
             }
@@ -821,12 +844,14 @@ public final class AppLifecycleDelegate: NSObject, NSApplicationDelegate, NSWind
         activateAppIfRunning()
         let alert = NSAlert()
         alert.alertStyle = .warning
+        alert.window.appearance = NSAppearance(named: .darkAqua)
         alert.messageText = "Удалить системный помощник?"
         alert.informativeText = "Активный туннель будет остановлен, а LaunchDaemon и защищённые бинарники ядер будут удалены из системы."
-        alert.addButton(withTitle: "Удалить")
         alert.addButton(withTitle: "Отмена")
+        let confirmButton = alert.addButton(withTitle: "Удалить")
+        confirmButton.hasDestructiveAction = true
 
-        if alert.runModal() == .alertFirstButtonReturn {
+        if alert.runModal() == .alertSecondButtonReturn {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.appViewModel.uninstallHelper()

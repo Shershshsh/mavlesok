@@ -414,4 +414,18 @@ struct RoutingRulesTests {
         )
         #expect(!FileManager.default.fileExists(atPath: bakURL.path))
     }
+
+    @Test("DomainNormalizer strips leading *. wildcard while preserving suffix rules")
+    func test_domain_normalizer_wildcard_strip() throws {
+        #expect(try DomainNormalizer.normalize("*.example.com") == "example.com")
+        #expect(try DomainNormalizer.normalize("domain:*.YouTube.com/watch?v=1") == "youtube.com")
+        #expect(try DomainNormalizer.normalize(".local") == ".local")
+
+        #expect(throws: RoutingRuleError.domainMissingDot("local")) {
+            _ = try DomainNormalizer.normalize("*.local")
+        }
+        #expect(throws: RoutingRuleError.invalidDomainCharacters("..example.com")) {
+            _ = try DomainNormalizer.normalize("..example.com")
+        }
+    }
 }

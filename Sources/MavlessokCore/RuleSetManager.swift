@@ -326,7 +326,12 @@ public actor RuleSetManager {
         for tag in tags {
             let fileURL = geoDir.appendingPathComponent("\(tag).srs", isDirectory: false)
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: fileURL.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path)
+            let fileSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+            guard fileManager.fileExists(atPath: fileURL.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue,
+                  fileSize > 0
+            else {
                 if RuleSetClassification.isOptionalTag(tag) {
                     missingOptional.append(tag)
                 } else {
@@ -337,7 +342,6 @@ public actor RuleSetManager {
 
             readyPaths[tag] = fileURL.path
 
-            let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path)
             if let modificationDate = attributes?[.modificationDate] as? Date {
                 if now.timeIntervalSince(modificationDate) >= Self.ttlSeconds {
                     staleTags.append(tag)
@@ -513,6 +517,31 @@ public actor RuleSetManager {
             result.append(tag)
         }
         return result
+    }
+
+    /// Verifies that a compiled binary `.srs` rule-set decompiles cleanly via `sing-box rule-set decompile`.
+    public nonisolated static func verifyCompiledRuleSet(
+        at candidateURL: URL,
+        singBoxPath: String,
+        timeout: Duration = defaultDecompileTimeout
+    ) async -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: singBoxPath) else {
+            return false
+        }
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(".srs-verify-\(UUID().uuidString).json", isDirectory: false)
+        defer {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+        guard let result = try? await runSingBoxDecompile(
+            singBoxPath: singBoxPath,
+            candidateURL: candidateURL,
+            outputURL: outputURL,
+            timeout: timeout
+        ) else {
+            return false
+        }
+        return result.exitCode == 0 && FileManager.default.fileExists(atPath: outputURL.path)
     }
 
     private nonisolated static func runSingBoxDecompile(

@@ -24,7 +24,13 @@ public struct ProfileEditorSheet: View {
     public let canEditURL: Bool
     private let onSave: @MainActor (_ name: String, _ url: String) async throws -> Void
 
+    private enum Field: Hashable {
+        case name
+        case url
+    }
+
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
     @State private var name: String
     @State private var url: String
     @State private var validationError: String?
@@ -100,7 +106,14 @@ public struct ProfileEditorSheet: View {
                     .textFieldStyle(.plain)
                     .font(MavlessokTheme.Typography.body)
                     .foregroundStyle(MavlessokTheme.Colors.text)
-                    .mavlessokInputSurface()
+                    .focused($focusedField, equals: .name)
+                    .mavlessokInputSurface(isHighlighted: focusedField == .name)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !isSaving {
+                            focusedField = .name
+                        }
+                    }
                     .disabled(isSaving)
             }
 
@@ -115,7 +128,14 @@ public struct ProfileEditorSheet: View {
                     .mavlessokTabularMono(MavlessokTheme.Typography.monoBody)
                     .foregroundStyle(canEditURL ? MavlessokTheme.Colors.text : MavlessokTheme.Colors.textMuted)
                     .autocorrectionDisabled()
-                    .mavlessokInputSurface(isHighlighted: validationError != nil)
+                    .focused($focusedField, equals: .url)
+                    .mavlessokInputSurface(isHighlighted: validationError != nil || focusedField == .url)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if canEditURL && !isSaving {
+                            focusedField = .url
+                        }
+                    }
                     .disabled(!canEditURL || isSaving)
                     .onChange(of: url) { _, newValue in
                         handleURLChange(newValue)

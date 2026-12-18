@@ -127,7 +127,7 @@ public struct HelperInstallSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 450)
+        .frame(width: 500)
         .background(MavlessokTheme.Colors.bgElevated)
         .preferredColorScheme(.dark)
         .alert("Удалить системный помощник?", isPresented: $isConfirmingUninstall) {

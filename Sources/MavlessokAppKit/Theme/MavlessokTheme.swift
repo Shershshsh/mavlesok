@@ -199,7 +199,7 @@ public enum MavlessokTheme {
     /// Layout constants aligned with `docs/04` §2–3.
     public enum Layout {
         public static let mainWindowDefaultSize = CGSize(width: 460, height: 660)
-        public static let mainWindowMinSize = CGSize(width: 380, height: 540)
+        public static let mainWindowMinSize = CGSize(width: 420, height: 540)
         public static let monitorWindowDefaultSize = CGSize(width: 680, height: 600)
         public static let monitorWindowMinSize = CGSize(width: 400, height: 440)
         public static let tunBadgeHideThreshold: CGFloat = 415
@@ -394,6 +394,7 @@ public struct MavlessokActionButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(.system(size: 12.5, weight: .semibold))
+                .lineLimit(1)
                 .foregroundStyle(foregroundColor)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
@@ -594,6 +595,7 @@ public struct MavlessokStatusPill: View {
             MavlessokPulsingDot(color: presentation.color, isPulsing: presentation.isPulsing, size: 7)
             Text(presentation.title)
                 .font(MavlessokTheme.Typography.badge)
+                .lineLimit(1)
                 .tracking(0.4)
                 .foregroundStyle(presentation.color)
         }
@@ -623,6 +625,7 @@ public struct MavlessokBadge: View {
     public var body: some View {
         Text(title)
             .font(MavlessokTheme.Typography.badge)
+            .lineLimit(1)
             .foregroundStyle(tone.color)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
@@ -675,20 +678,24 @@ public struct MavlessokBanner: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if let actionTitle, let onAction {
-                Button(actionTitle, action: onAction)
-                    .buttonStyle(.plain)
-                    .font(MavlessokTheme.Typography.captionMedium)
-                    .foregroundStyle(tone.color)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(tone.color.opacity(0.16))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(tone.color.opacity(0.35), lineWidth: 1)
-                    )
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(MavlessokTheme.Typography.captionMedium)
+                        .lineLimit(1)
+                        .foregroundStyle(tone.color)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(tone.color.opacity(0.16))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(tone.color.opacity(0.35), lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
 
             if let onDismiss {
@@ -697,6 +704,7 @@ public struct MavlessokBanner: View {
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(MavlessokTheme.Colors.textSecondary)
                         .padding(4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Скрыть сообщение")

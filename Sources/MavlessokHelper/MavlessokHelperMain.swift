@@ -170,8 +170,8 @@ struct MavlessokHelperMain {
         let signalName = (receivedSignal == SIGTERM) ? "SIGTERM" : "SIGINT"
         await logger.log(level: .info, message: "Received \(signalName); shutting down helper cleanly")
 
-        await server.stop()
         await sessionActor.shutdown()
+        await server.stop()
         signalWaiter.cancel()
 
         await logger.log(level: .info, message: "MavlessokHelper shutdown complete")
@@ -187,6 +187,16 @@ struct MavlessokHelperMain {
                 attributes: [.posixPermissions: 0o700]
             )
             _ = Darwin.chmod(dir.path, 0o700)
+        }
+
+        // Remove orphaned temporary core configs (containing profile credentials) left by any abrupt SIGKILL/reboot.
+        if let tempItems = try? fileManager.contentsOfDirectory(
+            at: config.tempConfigDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for item in tempItems where item.lastPathComponent.hasPrefix("mavlessok-") && item.pathExtension == "json" {
+                try? fileManager.removeItem(at: item)
+            }
         }
         try fileManager.createDirectory(
             at: config.logsDirectory,

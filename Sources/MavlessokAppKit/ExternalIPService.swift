@@ -13,7 +13,8 @@ public final class ExternalIPService: ExternalIPFetching, Sendable {
     public static let defaultEndpoints: [URL] = [
         URL(string: "https://api.ipify.org")!,
         URL(string: "https://ifconfig.me/ip")!,
-        URL(string: "https://icanhazip.com")!
+        URL(string: "https://icanhazip.com")!,
+        URL(string: "https://api64.ipify.org")!
     ]
     public static let defaultTimeoutSeconds: TimeInterval = 3.0
     public static let defaultMaxBytes: Int = 256

@@ -5,10 +5,21 @@ import Foundation
 public struct XrayAccessLogParser: Sendable {
     public static let defaultCapacity = 250
 
+    private struct PendingSniffedDetour {
+        let network: String
+        let port: UInt16
+        let outbound: String
+        let host: String
+        let timestamp: Date
+    }
+
     private let capacity: Int
     private var entries: [ConnectionSnapshot] = []
     private var head: Int = 0
     private var nextCounter: UInt64 = 0
+    private var pendingDetours: [PendingSniffedDetour] = []
+    private static let detourMatchTTL: TimeInterval = 5.0
+    private static let maxPendingDetours = 64
 
     public init(capacity: Int = defaultCapacity) {
         self.capacity = max(1, capacity)
@@ -17,7 +28,14 @@ public struct XrayAccessLogParser: Sendable {
 
     /// Parses a single access-log line; returns the created `ConnectionSnapshot` and appends it to the ring buffer if accepted.
     public mutating func observeLine(_ line: String, now: Date = Date()) -> ConnectionSnapshot? {
-        guard let parsed = parseLine(line) else {
+        pruneExpiredDetours(now: now)
+
+        if let detourEvent = parseDetourLine(line) {
+            recordPendingDetour(detourEvent, now: now)
+            return nil
+        }
+
+        guard let parsed = parseLine(line, now: now) else {
             return nil
         }
 
@@ -59,7 +77,7 @@ public struct XrayAccessLogParser: Sendable {
         let metadata: ConnectionMetadata
     }
 
-    private func parseLine(_ rawLine: String) -> ParsedAccessEvent? {
+    private mutating func parseLine(_ rawLine: String, now: Date) -> ParsedAccessEvent? {
         var line = rawLine
         while line.last == "\n" || line.last == "\r" {
             line.removeLast()
@@ -101,14 +119,101 @@ public struct XrayAccessLogParser: Sendable {
             return nil
         }
         let outbound = rawOutbound.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !outbound.isEmpty, outbound != "dns-out" else {
+        guard !outbound.isEmpty, outbound != "dns-out", outbound != "block" else {
             return nil
         }
 
-        guard let metadata = parseDestination(dest) else {
+        guard var metadata = parseDestination(dest) else {
             return nil
         }
+        if metadata.host.isEmpty, !metadata.destinationIP.isEmpty,
+           let sniffedHost = consumeMatchingDetourHost(
+               network: metadata.network,
+               port: metadata.destinationPort,
+               outbound: outbound,
+               now: now
+           )
+        {
+            metadata.host = sniffedHost
+        }
         return ParsedAccessEvent(outbound: outbound, rule: rule, metadata: metadata)
+    }
+
+    private func parseDetourLine(_ rawLine: String) -> (network: String, port: UInt16, outbound: String, host: String)? {
+        var line = rawLine
+        while line.last == "\n" || line.last == "\r" {
+            line.removeLast()
+        }
+
+        // Matches: [Info] [<sid>] app/dispatcher: taking detour [<outbound>] for [<net>:<host>:<port>]
+        guard let detourMarker = line.range(of: "app/dispatcher: taking detour [") else {
+            return nil
+        }
+        let afterMarker = line[detourMarker.upperBound...]
+        guard let outboundEnd = afterMarker.firstIndex(of: "]") else {
+            return nil
+        }
+        let outbound = String(afterMarker[..<outboundEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !outbound.isEmpty, outbound != "dns-out", outbound != "block" else {
+            return nil
+        }
+
+        let afterOutbound = afterMarker[afterMarker.index(after: outboundEnd)...]
+        guard let forMarker = afterOutbound.range(of: " for [") else {
+            return nil
+        }
+        let targetPart = afterOutbound[forMarker.upperBound...]
+        guard let targetEnd = targetPart.firstIndex(of: "]") else {
+            return nil
+        }
+        let target = String(targetPart[..<targetEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let metadata = parseDestination(target), !metadata.host.isEmpty else {
+            return nil
+        }
+        return (metadata.network, metadata.destinationPort, outbound, metadata.host)
+    }
+
+    private mutating func recordPendingDetour(
+        _ event: (network: String, port: UInt16, outbound: String, host: String),
+        now: Date
+    ) {
+        if pendingDetours.count >= Self.maxPendingDetours {
+            pendingDetours.removeFirst()
+        }
+        pendingDetours.append(
+            PendingSniffedDetour(
+                network: event.network,
+                port: event.port,
+                outbound: event.outbound,
+                host: event.host,
+                timestamp: now
+            )
+        )
+    }
+
+    private mutating func consumeMatchingDetourHost(
+        network: String,
+        port: UInt16,
+        outbound: String,
+        now: Date
+    ) -> String? {
+        guard let index = pendingDetours.firstIndex(where: { entry in
+            entry.network == network
+                && entry.port == port
+                && entry.outbound == outbound
+                && abs(now.timeIntervalSince(entry.timestamp)) <= Self.detourMatchTTL
+        }) else {
+            return nil
+        }
+        let host = pendingDetours[index].host
+        pendingDetours.remove(at: index)
+        return host
+    }
+
+    private mutating func pruneExpiredDetours(now: Date) {
+        pendingDetours.removeAll { entry in
+            abs(now.timeIntervalSince(entry.timestamp)) > Self.detourMatchTTL
+        }
     }
 
     private func parseDestination(_ dest: String) -> ConnectionMetadata? {

@@ -40,6 +40,9 @@ private actor MockNetworkController: NetworkControlling {
     private(set) var applyTunDNSCalls: [(dnsIP: String, core: CoreKind)] = []
     private(set) var restoreCalls = 0
     private(set) var flushCalls = 0
+    var recoverCorruptResult = false
+    private(set) var recoverCorruptCalls = 0
+    private(set) var clearOrphanedTunDNSCalls: [String] = []
 
     func pauseNextApplyTunDNS() {
         pauseNextApplyTunDNSFlag = true
@@ -111,6 +114,22 @@ private actor MockNetworkController: NetworkControlling {
         if let flushError {
             throw flushError
         }
+    }
+
+    func setRecoverCorruptResult(_ result: Bool) {
+        recoverCorruptResult = result
+    }
+
+    func recoverCorruptJournalIfPresent() async -> Bool {
+        recoverCorruptCalls += 1
+        if recoverCorruptResult {
+            restoreError = nil
+        }
+        return recoverCorruptResult
+    }
+
+    func clearOrphanedTunDNSIfJournalEmpty(dnsIP: String) async {
+        clearOrphanedTunDNSCalls.append(dnsIP)
     }
 }
 
@@ -3196,5 +3215,66 @@ struct SessionActorTests {
         await #expect(throws: CancellationError.self) {
             _ = try await probeTask.value
         }
+    }
+
+    @Test("Round 3: invalid replace connect preserves active session and resetNetwork quarantines corrupt journal + clears orphaned TUN DNS")
+    func round3InvalidReplacePreservesActiveSessionAndResetRecovery() async throws {
+        let dirs = try makeTempDirectories()
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+
+        let network = MockNetworkController()
+        let stubCores = OSAllocatedUnfairLock<[StubCoreProcess]>(initialState: [])
+        await network.setUtunExistsHandler { _ in
+            stubCores.withLock { $0.last?.isRunning() ?? false }
+        }
+        let logger = RollingLogger(logsDirectory: dirs.logsDir)
+        let config = SessionActorConfiguration(
+            singBoxBinaryPath: "/bin/sh",
+            xrayBinaryPath: "/bin/sh",
+            tempConfigDirectory: dirs.configDir,
+            tunActivationTimeout: .seconds(2),
+            tunPollInterval: .milliseconds(10),
+            tickInterval: .milliseconds(50),
+            utunTeardownPollAttempts: 2,
+            utunTeardownPollInterval: .milliseconds(5)
+        )
+        let session = SessionActor(
+            configuration: config,
+            network: network,
+            logger: logger,
+            dnsProbe: MockDnsProbeTransport(),
+            clashAPI: MockClashAPIClient(),
+            portAllocator: MockPortAllocator(),
+            ruleSetManager: MockRuleSetManager(),
+            coreFactory: { _, _, _, _, _ in
+                let core = StubCoreProcess()
+                stubCores.withLock { $0.append(core) }
+                return core
+            }
+        )
+
+        let readyRes = await session.connect(url: singBoxURL, rules: .default, dataDir: dirs.dataDir, replace: false)
+        #expect(readyRes.ok)
+        #expect(readyRes.status.phase == .ready)
+        let initialSessionID = readyRes.status.sessionID
+
+        // Invalid replace request must fail without tearing down or changing active session.
+        let invalidReplace = await session.connect(url: "not-a-valid-profile", rules: .default, dataDir: dirs.dataDir, replace: true)
+        #expect(!invalidReplace.ok)
+        #expect(stubCores.withLock { $0.first?.isRunning() == true })
+        let afterInvalidStatus = await session.currentStatus()
+        #expect(afterInvalidStatus.phase == .ready)
+        #expect(afterInvalidStatus.sessionID == initialSessionID)
+
+        _ = await session.disconnect()
+        await network.setRecoverCorruptResult(true)
+        await network.setRestoreError(MacNetworkError.dnsRestoreFailed(services: ["Wi-Fi"], detail: "corrupt journal"))
+        await session.recordStartupDNSRestoreFailure("corrupt")
+        let resetRes = await session.resetNetwork()
+        #expect(resetRes.ok)
+        #expect(await network.recoverCorruptCalls == 1)
+        #expect(await network.clearOrphanedTunDNSCalls.contains(config.tunDNSIP))
+
+        await session.shutdown()
     }
 }

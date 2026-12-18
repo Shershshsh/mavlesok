@@ -56,7 +56,16 @@ public final class KeychainStore: SecretStore, Sendable {
             return
         }
 
-        if updateStatus == errSecItemNotFound {
+        // Ad-hoc signed rebuilds change CDHash so legacy Keychain ACL rejects SecItemUpdate; recreate item under new signature.
+        let aclMismatchStatuses: Set<OSStatus> = [
+            errSecAuthFailed,
+            errSecInteractionNotAllowed,
+            errSecUserCanceled
+        ]
+        if updateStatus == errSecItemNotFound || aclMismatchStatuses.contains(updateStatus) {
+            if aclMismatchStatuses.contains(updateStatus) {
+                _ = SecItemDelete(query as CFDictionary)
+            }
             var addQuery = query
             addQuery[kSecValueData as String] = data
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)

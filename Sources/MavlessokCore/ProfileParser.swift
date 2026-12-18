@@ -492,7 +492,12 @@ public enum ProfileParser: Sendable {
             core = .singBox
         }
 
-        let sni = nonEmptyTrimmed(components.query.value(forAnyOf: "sni")) ?? ""
+        let rawHostParam = nonEmptyTrimmed(components.query.value(forAnyOf: "host"))
+        let sni = nonEmptyTrimmed(components.query.value(forAnyOf: "sni"))
+            ?? (security == "tls" ? nonEmptyTrimmed(components.query.value(forAnyOf: "peer")) : nil)
+            ?? (security == "tls" ? rawHostParam : nil)
+            ?? (security == "tls" && !serverInfo.isIP ? serverInfo.server : nil)
+            ?? ""
         let pbk = nonEmptyTrimmed(components.query.value(forAnyOf: "pbk"))
         let realityPasswordFallback = nonEmptyTrimmed(components.query.value(forAnyOf: "password"))
         let resolvedPublicKey: String?
@@ -532,7 +537,8 @@ public enum ProfileParser: Sendable {
         }
 
         let encryption = nonEmptyTrimmed(components.query.value(forAnyOf: "encryption")) ?? "none"
-        let flow = nonEmptyTrimmed(components.query.value(forAnyOf: "flow"))
+        let rawFlow = nonEmptyTrimmed(components.query.value(forAnyOf: "flow"))
+        let flow = (rawFlow?.caseInsensitiveCompare("none") == .orderedSame) ? nil : rawFlow
         let fingerprint = nonEmptyTrimmed(components.query.value(forAnyOf: "fp")) ?? "chrome"
         let shortID = nonEmptyTrimmed(components.query.value(forAnyOf: "sid")) ?? ""
         let spiderX = nonEmptyTrimmed(components.query.value(forAnyOf: "spx"))
@@ -622,7 +628,7 @@ public enum ProfileParser: Sendable {
         let decodedPassword = try components.rawPassword.map(percentDecode)
 
         let password: String
-        if let decodedPassword, !decodedPassword.isEmpty {
+        if let decodedPassword, !(username.isEmpty && decodedPassword.isEmpty) {
             password = "\(username):\(decodedPassword)"
         } else if !username.isEmpty {
             password = username
@@ -643,7 +649,8 @@ public enum ProfileParser: Sendable {
         let insecure = isTruthyFlag(components.query.value(forAnyOf: "insecure"))
             || isTruthyFlag(components.query.value(forAnyOf: "allowInsecure"))
         let alpn = parseALPN(components.query.value(forAnyOf: "alpn"))
-        let obfs = nonEmptyTrimmed(components.query.value(forAnyOf: "obfs"))
+        let rawObfs = nonEmptyTrimmed(components.query.value(forAnyOf: "obfs"))
+        let obfs = (rawObfs?.caseInsensitiveCompare("none") == .orderedSame) ? nil : rawObfs
         let obfsPassword = nonEmpty(components.query.value(forAnyOf: "obfs-password", "obfs_password"))
         let upMbps = parseOptionalUInt32(components.query.value(forAnyOf: "upmbps", "up_mbps"))
         let downMbps = parseOptionalUInt32(components.query.value(forAnyOf: "downmbps", "down_mbps"))
@@ -691,14 +698,17 @@ public enum ProfileParser: Sendable {
             ? username
             : (components.query.value(forAnyOf: "auth") ?? "")
 
-        let upMbps = parseOptionalUInt32(components.query.value(forAnyOf: "upmbps", "up_mbps")) ?? 100
-        let downMbps = parseOptionalUInt32(components.query.value(forAnyOf: "downmbps", "down_mbps")) ?? 100
+        let parsedUpMbps = parseOptionalUInt32(components.query.value(forAnyOf: "upmbps", "up_mbps"))
+        let upMbps = (parsedUpMbps ?? 0) > 0 ? parsedUpMbps! : 100
+        let parsedDownMbps = parseOptionalUInt32(components.query.value(forAnyOf: "downmbps", "down_mbps"))
+        let downMbps = (parsedDownMbps ?? 0) > 0 ? parsedDownMbps! : 100
         let sni = nonEmptyTrimmed(components.query.value(forAnyOf: "sni"))
             ?? nonEmptyTrimmed(components.query.value(forAnyOf: "peer"))
             ?? serverInfo.server
         let insecure = isTruthyFlag(components.query.value(forAnyOf: "insecure"))
             || isTruthyFlag(components.query.value(forAnyOf: "allowInsecure"))
-        let obfs = nonEmptyTrimmed(components.query.value(forAnyOf: "obfs"))
+        let rawObfs = nonEmptyTrimmed(components.query.value(forAnyOf: "obfs"))
+        let obfs = (rawObfs?.caseInsensitiveCompare("none") == .orderedSame) ? nil : rawObfs
 
         let config = Hysteria1Config(
             authString: authString,
@@ -847,7 +857,7 @@ public enum ProfileParser: Sendable {
         let rawUsername: String?
         let rawPassword: String?
         let hostPort: String
-        if let atIndex = authority.firstIndex(of: "@") {
+        if let atIndex = authority.lastIndex(of: "@") {
             let userInfo = String(authority[..<atIndex])
             hostPort = String(authority[authority.index(after: atIndex)...])
             if let colonIndex = userInfo.firstIndex(of: ":") {
@@ -863,7 +873,7 @@ public enum ProfileParser: Sendable {
             hostPort = authority
         }
 
-        let (host, rawPortSpec) = try splitAndValidateHostPort(hostPort)
+        let (host, rawPortSpec) = try splitAndValidateHostPort(hostPort, scheme: scheme)
 
         return AuthorityComponents(
             scheme: scheme,
@@ -876,7 +886,10 @@ public enum ProfileParser: Sendable {
         )
     }
 
-    private static func splitAndValidateHostPort(_ hostPort: String) throws -> (host: String, rawPortSpec: String?) {
+    private static func splitAndValidateHostPort(
+        _ hostPort: String,
+        scheme: String
+    ) throws -> (host: String, rawPortSpec: String?) {
         guard !hostPort.isEmpty else {
             throw ProfileParseError.missingHost
         }
@@ -907,8 +920,17 @@ public enum ProfileParser: Sendable {
         guard !hostPort.contains("["), !hostPort.contains("]") else {
             throw ProfileParseError.invalidHost(hostPort)
         }
-        guard !hostPort.contains("::"), hostPort.filter({ $0 == ":" }).count <= 1 else {
+        guard !hostPort.contains("::") else {
             throw ProfileParseError.invalidHost(hostPort)
+        }
+        let colonCount = hostPort.filter({ $0 == ":" }).count
+        if colonCount > 1 {
+            guard (scheme == "hy2" || scheme == "hysteria2"),
+                  canonicalIPv6(hostPort) == nil,
+                  (colonCount <= 2 || hostPort.contains(","))
+            else {
+                throw ProfileParseError.invalidHost(hostPort)
+            }
         }
 
         let rawHost: String

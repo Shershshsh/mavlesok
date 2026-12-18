@@ -1235,7 +1235,8 @@ public final class UnixSocketServer: @unchecked Sendable {
                         helperVersion: helperVersion,
                         protocolVersion: IPCProtocolConstants.protocolVersion,
                         coreVersions: coreVersions,
-                        status: status
+                        status: status,
+                        debugLoggingEnabled: logger.isDebugEnabled
                     )
                 )
             )
@@ -1321,11 +1322,7 @@ public final class UnixSocketServer: @unchecked Sendable {
 
         case .setDebugLogging(let payload):
             do {
-                try RollingLogger.setDebugMarker(enabled: payload.enabled, in: logger.logsDirectory)
-                await logger.log(
-                    level: .info,
-                    message: "Debug logging marker \(payload.enabled ? "enabled" : "disabled") for next helper start"
-                )
+                try await logger.setDebugEnabled(payload.enabled)
                 let status = await sessionActor.currentStatus()
                 return IPCEnvelope(
                     id: requestID,
@@ -1333,7 +1330,7 @@ public final class UnixSocketServer: @unchecked Sendable {
                         IPCCommandResult(
                             ok: true,
                             status: status,
-                            message: "Debug logging \(payload.enabled ? "enabled" : "disabled") for next launch."
+                            message: "Debug logging \(payload.enabled ? "enabled" : "disabled")."
                         )
                     )
                 )
@@ -1947,7 +1944,7 @@ public enum CoreVersionProber: Sendable {
     public static func probe(
         singBoxPath: String,
         xrayPath: String,
-        executor: any CommandExecutor = ProcessCommandExecutor(timeout: .seconds(5))
+        executor: any CommandExecutor = ProcessCommandExecutor(timeout: .seconds(10))
     ) async -> CoreVersions {
         async let singBoxVersion = probeSingle(binaryPath: singBoxPath, parser: CoreVersionParser.parseSingBoxVersion, executor: executor)
         async let xrayVersion = probeSingle(binaryPath: xrayPath, parser: CoreVersionParser.parseXrayVersion, executor: executor)

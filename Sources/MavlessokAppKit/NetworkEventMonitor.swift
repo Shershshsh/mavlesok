@@ -47,8 +47,8 @@ public struct NetworkPathSnapshot: Equatable, Hashable, Sendable {
 
         self.init(
             status: path.status,
-            nonUtunInterfaces: interfaces,
-            nonUtunGateways: gateways,
+            nonUtunInterfaces: interfaces.sorted(),
+            nonUtunGateways: gateways.sorted(),
             supportsIPv4: path.supportsIPv4,
             supportsIPv6: path.supportsIPv6
         )

@@ -725,6 +725,89 @@ struct MacNetworkManagerTests {
           options  : mdns
           nameserver[0] : 172.28.240.2
         """, dnsIP: "172.28.240.2"))
+
+        // Multi-resolver scutil output containing a non-TUN global resolver must be rejected.
+        #expect(!MacNetworkManager.scutilHasConfiguredTunDNS("""
+        DNS configuration
+
+        resolver #1
+          nameserver[0] : 172.28.240.2
+
+        resolver #2
+          nameserver[0] : 8.8.8.8
+        """, dnsIP: "172.28.240.2"))
+    }
+
+    @Test("Round 3: applyTunDNS strips self-poisoned TUN DNS, restore prunes removed services, and corrupt journal quarantines")
+    func round3DnsSanitizationPruneAndCorruptQuarantine() async throws {
+        // 1. applyTunDNS filters 172.28.240.2 out of originalServers saved into dns-restore.json.
+        do {
+            let dir = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let journal = DnsRestoreJournal(fileURL: dir.appendingPathComponent("dns-restore.json"))
+
+            let executor = MockCommandExecutor { executable, arguments, _ in
+                switch (executable, arguments) {
+                case ("/sbin/route", ["-n", "get", "default"]):
+                    return (0, "  interface: en0\n", "")
+                case ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]):
+                    return (0, "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", "")
+                case ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]):
+                    return (0, "172.28.240.2\n1.1.1.1\n", "")
+                case ("/usr/sbin/networksetup", ["-setdnsservers", "Wi-Fi", "172.28.240.2"]):
+                    return (0, "", "")
+                case ("/usr/bin/dscacheutil", ["-flushcache"]),
+                     ("/usr/bin/killall", ["-HUP", "mDNSResponder"]):
+                    return (0, "", "")
+                default:
+                    return (1, "", "unexpected")
+                }
+            }
+
+            let manager = MacNetworkManager(journal: journal, executor: executor)
+            let entries = try await manager.applyTunDNS("172.28.240.2", core: .xray)
+            #expect(entries == [DnsRestoreEntry(serviceName: "Wi-Fi", originalServers: ["1.1.1.1"])])
+            let persisted = try await journal.loadEntries()
+            #expect(persisted == [DnsRestoreEntry(serviceName: "Wi-Fi", originalServers: ["1.1.1.1"])])
+        }
+
+        // 2. restoreDNSFromJournal prunes deleted/unrecognized services instead of wedging recovery.
+        do {
+            let dir = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let journal = DnsRestoreJournal(fileURL: dir.appendingPathComponent("dns-restore.json"))
+            try await journal.record([DnsRestoreEntry(serviceName: "RemovedUSB", originalServers: ["1.1.1.1"])])
+
+            let executor = MockCommandExecutor { executable, arguments, _ in
+                switch (executable, arguments) {
+                case ("/usr/sbin/networksetup", ["-setdnsservers", "RemovedUSB", "1.1.1.1"]):
+                    return (4, "", "RemovedUSB is not a recognized network service.")
+                case ("/usr/bin/dscacheutil", ["-flushcache"]),
+                     ("/usr/bin/killall", ["-HUP", "mDNSResponder"]):
+                    return (0, "", "")
+                default:
+                    return (1, "", "unexpected")
+                }
+            }
+
+            let manager = MacNetworkManager(journal: journal, executor: executor)
+            try await manager.restoreDNSFromJournal()
+            let remaining = try await journal.loadEntries()
+            #expect(remaining.isEmpty)
+        }
+
+        // 3. DnsRestoreJournal.quarantineCorruptJournalIfPresent moves corrupt JSON aside.
+        do {
+            let dir = try makeTempDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let journalURL = dir.appendingPathComponent("dns-restore.json")
+            try Data("{corrupt".utf8).write(to: journalURL)
+            let journal = DnsRestoreJournal(fileURL: journalURL)
+            try await journal.quarantineCorruptJournalIfPresent()
+            #expect(!FileManager.default.fileExists(atPath: journalURL.path))
+            let remaining = try await journal.loadEntries()
+            #expect(remaining.isEmpty)
+        }
     }
 
     // MARK: - ProcessCommandExecutor

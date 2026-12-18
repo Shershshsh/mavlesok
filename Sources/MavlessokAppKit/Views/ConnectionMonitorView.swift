@@ -3,6 +3,7 @@ import SwiftUI
 /// Live Connection Monitor window (`docs/04` §3).
 public struct ConnectionMonitorView: View {
     @Bindable private var viewModel: MonitorViewModel
+    @FocusState private var isSearchFocused: Bool
 
     public init(viewModel: MonitorViewModel) {
         self.viewModel = viewModel
@@ -119,6 +120,7 @@ public struct ConnectionMonitorView: View {
                         .mavlessokTabularMono(MavlessokTheme.Typography.monoBody)
                         .foregroundStyle(MavlessokTheme.Colors.text)
                         .autocorrectionDisabled()
+                        .focused($isSearchFocused)
 
                     if !viewModel.searchQuery.isEmpty {
                         Button {
@@ -127,12 +129,18 @@ public struct ConnectionMonitorView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 12))
                                 .foregroundStyle(MavlessokTheme.Colors.textMuted)
+                                .padding(4)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Очистить поиск")
                     }
                 }
-                .mavlessokInputSurface(horizontalPadding: 9, verticalPadding: 6)
+                .mavlessokInputSurface(isHighlighted: isSearchFocused, horizontalPadding: 9, verticalPadding: 6)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    isSearchFocused = true
+                }
 
                 Picker("Процесс", selection: $viewModel.selectedProcessFilter) {
                     Text("Все процессы").tag(String?.none)
@@ -229,6 +237,7 @@ public struct ConnectionMonitorView: View {
                             lineWidth: 1
                         )
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -267,6 +276,7 @@ public struct ConnectionMonitorView: View {
                         lineWidth: 1
                     )
             )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
     }

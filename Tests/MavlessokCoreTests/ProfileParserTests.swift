@@ -705,4 +705,52 @@ struct ProfileParserTests {
         #expect(ProfileParser.extractDisplayHost("hy2://pass@[fe80::1]:443,20000-20100") == "[fe80::1]")
         #expect(ProfileParser.extractDisplayHost("hy2://pass@1.2.3.4:443,20000-30000") == "1.2.3.4")
     }
+
+    @Test("Round 3: VLESS flow=none & omitted TLS SNI, Hysteria2 password/port edge cases, and Hysteria1 zero bandwidth")
+    func round3ProfileParserEdgeCases() throws {
+        // 1. VLESS flow=none normalizes to nil and omitted TLS SNI defaults to non-IP server hostname.
+        let vless = try ProfileParser.parse(
+            "vless://\(validUUID)@vpn.example.com:443?security=tls&type=tcp&flow=none#VLESSDefaultSNI"
+        )
+        guard case .vless(let vlessSpec) = vless.protocolSpec else {
+            Issue.record("Expected .vless protocolSpec")
+            return
+        }
+        #expect(vlessSpec.flow == nil)
+        #expect(vlessSpec.sni == "vpn.example.com")
+
+        // 2. Hysteria2 preserves trailing ':' password when password portion is empty.
+        let hy2TrailingColon = try ProfileParser.parse("hy2://user:@hy2.example.com:443")
+        guard case .hysteria2(let hy2TrailingSpec) = hy2TrailingColon.protocolSpec else {
+            Issue.record("Expected .hysteria2 protocolSpec")
+            return
+        }
+        #expect(hy2TrailingSpec.password == "user:")
+
+        // 3. Hysteria2 handles unencoded '@' in password, colon port hopping, obfs=none, and zero bandwidth.
+        let hy2Edge = try ProfileParser.parse(
+            "hy2://p@ss:sec@hy2.example.com:20000:20010?obfs=none&obfs-password=ignored&upmbps=0&downmbps=0"
+        )
+        #expect(hy2Edge.port == 20000)
+        #expect(hy2Edge.serverPorts == ["20000:20010"])
+        guard case .hysteria2(let hy2EdgeSpec) = hy2Edge.protocolSpec else {
+            Issue.record("Expected .hysteria2 protocolSpec")
+            return
+        }
+        #expect(hy2EdgeSpec.password == "p@ss:sec")
+        #expect(hy2EdgeSpec.obfs == nil)
+        #expect(hy2EdgeSpec.obfsPassword == "ignored")
+
+        // 4. Hysteria1 coerces upmbps=0/downmbps=0 to 100 and obfs=none to nil.
+        let hy1 = try ProfileParser.parse(
+            "hysteria://hy1.example.com:8443?auth=tok&upmbps=0&downmbps=0&obfs=none"
+        )
+        guard case .hysteria1(let hy1Spec) = hy1.protocolSpec else {
+            Issue.record("Expected .hysteria1 protocolSpec")
+            return
+        }
+        #expect(hy1Spec.upMbps == 100)
+        #expect(hy1Spec.downMbps == 100)
+        #expect(hy1Spec.obfs == nil)
+    }
 }

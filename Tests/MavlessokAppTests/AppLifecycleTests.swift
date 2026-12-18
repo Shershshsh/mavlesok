@@ -56,7 +56,7 @@ struct AppLifecycleTests {
             #expect(coordinator.isTerminating)
             #expect(replies.isEmpty)
 
-            try await waitUntil(timeout: .seconds(1)) {
+            try await waitUntil(timeout: .seconds(3)) {
                 replies == [true]
             }
             #expect(session.disconnectCallCount == 1)

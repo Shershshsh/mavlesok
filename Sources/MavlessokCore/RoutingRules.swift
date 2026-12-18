@@ -58,6 +58,10 @@ public enum DomainNormalizer: Sendable {
             }
         }
 
+        if value.hasPrefix("*.") {
+            value.removeFirst(2)
+        }
+
         if value.hasPrefix("www.") {
             value.removeFirst(4)
         }

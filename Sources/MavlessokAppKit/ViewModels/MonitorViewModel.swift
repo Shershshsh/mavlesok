@@ -208,11 +208,12 @@ public final class MonitorViewModel {
         isSessionActive = (status.phase == .ready || status.phase == .degraded)
 
         let sessionChanged = status.sessionID != currentSessionID
-        let enteredDisconnected = status.phase == .disconnected && previousPhase != .disconnected
+        let enteredTerminalInactive = (status.phase == .disconnected || status.phase == .failed)
+            && previousPhase != status.phase
 
-        if sessionChanged || enteredDisconnected {
+        if sessionChanged || enteredTerminalInactive {
             resetSessionData(sessionID: status.sessionID)
-        } else if status.phase == .disconnected {
+        } else if status.phase == .disconnected || status.phase == .failed {
             isHelperReachable = true
         }
     }
@@ -342,7 +343,7 @@ public final class MonitorViewModel {
     // MARK: - 1 Hz Polling Lifecycle
 
     public func startPolling() {
-        stopPolling()
+        guard !isPolling else { return }
         isPolling = true
 
         let interval = pollInterval
@@ -377,19 +378,20 @@ public final class MonitorViewModel {
             return
         }
 
+        let pollSessionID = currentSessionID
         await refreshRegularProcessesIfNeeded()
 
         do {
             let snapshots = try await helperClient.fetchConnections()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, currentSessionID == pollSessionID else { return }
             if !hasObservedSessionStatus || isSessionActive {
                 isHelperReachable = true
-                applyConnections(snapshots, sessionID: currentSessionID, regularProcessIDs: nil)
+                applyConnections(snapshots, sessionID: pollSessionID, regularProcessIDs: nil)
             }
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, currentSessionID == pollSessionID else { return }
             if !hasObservedSessionStatus || isSessionActive {
                 isHelperReachable = false
             }
@@ -447,8 +449,7 @@ public final class MonitorViewModel {
             return
         }
         lastProcessDiscoveryAt = currentNow
-        let discovered = await processDiscovery.listProcesses()
-        let regularIDs = Set(discovered.filter(\.isRegularApp).map(\.id))
+        let regularIDs = await processDiscovery.listRegularAppIDs()
         if !regularIDs.isEmpty {
             discoveredRegularProcessIDs = regularIDs
         }
@@ -569,13 +570,13 @@ public final class MonitorViewModel {
         guard processName != osServiceProcessName else {
             return false
         }
-        if let knownRegularIDs {
-            return knownRegularIDs.contains(processName)
+        if let knownRegularIDs, knownRegularIDs.contains(processName) {
+            return true
         }
         if rawProcessPath.contains(".app/Contents/") {
             return true
         }
-        return !rawProcessPath.contains("/")
+        return knownRegularIDs == nil && !rawProcessPath.contains("/")
     }
 
     private static func formatDestination(host: String, destinationIP: String, port: UInt16) -> String {

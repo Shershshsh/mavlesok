@@ -415,8 +415,15 @@ public enum SingBoxConfigBuilder: Sendable {
             "uuid": config.uuid
         ]
 
-        if let flow = ConfigBuilderHelpers.nonEmptyTrimmed(config.flow) {
-            outbound["flow"] = flow
+        if config.allowsFlow,
+           config.security != "none",
+           let rawFlow = ConfigBuilderHelpers.nonEmptyTrimmed(config.flow),
+           rawFlow.caseInsensitiveCompare("none") != .orderedSame
+        {
+            let normalizedFlow = rawFlow.caseInsensitiveCompare("xtls-rprx-vision-udp443") == .orderedSame
+                ? "xtls-rprx-vision"
+                : rawFlow
+            outbound["flow"] = normalizedFlow
         }
 
         if config.security == "none" {
@@ -500,18 +507,21 @@ public enum SingBoxConfigBuilder: Sendable {
         }
         outbound["tls"] = tls
 
-        if let obfsType = ConfigBuilderHelpers.nonEmptyTrimmed(config.obfs) {
-            var obfs: [String: Any] = ["type": obfsType]
-            if let obfsPassword = config.obfsPassword, !obfsPassword.isEmpty {
-                obfs["password"] = obfsPassword
-            }
-            outbound["obfs"] = obfs
+        if let obfsType = ConfigBuilderHelpers.nonEmptyTrimmed(config.obfs),
+           obfsType.caseInsensitiveCompare("none") != .orderedSame,
+           let obfsPassword = config.obfsPassword,
+           !obfsPassword.isEmpty
+        {
+            outbound["obfs"] = [
+                "type": obfsType,
+                "password": obfsPassword
+            ]
         }
 
-        if let upMbps = config.upMbps {
+        if let upMbps = config.upMbps, upMbps > 0 {
             outbound["up_mbps"] = Int(upMbps)
         }
-        if let downMbps = config.downMbps {
+        if let downMbps = config.downMbps, downMbps > 0 {
             outbound["down_mbps"] = Int(downMbps)
         }
 
@@ -525,8 +535,8 @@ public enum SingBoxConfigBuilder: Sendable {
             "server": profile.server,
             "server_port": Int(profile.port),
             "auth_str": config.authString,
-            "up_mbps": Int(config.upMbps),
-            "down_mbps": Int(config.downMbps),
+            "up_mbps": Int(max(1, config.upMbps)),
+            "down_mbps": Int(max(1, config.downMbps)),
             "tls": [
                 "enabled": true,
                 "server_name": config.sni.isEmpty ? profile.server : config.sni,
@@ -534,7 +544,9 @@ public enum SingBoxConfigBuilder: Sendable {
             ] as [String: Any]
         ]
 
-        if let obfs = ConfigBuilderHelpers.nonEmptyTrimmed(config.obfs) {
+        if let obfs = ConfigBuilderHelpers.nonEmptyTrimmed(config.obfs),
+           obfs.caseInsensitiveCompare("none") != .orderedSame
+        {
             outbound["obfs"] = obfs
         }
 
@@ -701,7 +713,9 @@ public enum XrayConfigBuilder: Sendable {
             "id": config.uuid,
             "encryption": config.encryption.isEmpty ? "none" : config.encryption
         ]
-        if let flow = ConfigBuilderHelpers.nonEmptyTrimmed(config.effectiveXrayFlow) {
+        if let flow = ConfigBuilderHelpers.nonEmptyTrimmed(config.effectiveXrayFlow),
+           flow.caseInsensitiveCompare("none") != .orderedSame
+        {
             user["flow"] = flow
         }
 

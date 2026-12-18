@@ -782,4 +782,28 @@ struct RussiaPackAndRuleSetTests {
         #expect(Darwin.lstat(privateFile.path, &fileStat) == 0)
         #expect((fileStat.st_mode & 0o777) == 0o600)
     }
+
+    @Test("resolveRuleSets treats 0-byte cached .srs files as missing")
+    func resolveRuleSetsTreatsZeroByteSRSAsMissing() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let geoDir = RuleSetManager.cacheDirectory(in: tempDir)
+        try FileManager.default.createDirectory(at: geoDir, withIntermediateDirectories: true)
+        try Data().write(to: geoDir.appendingPathComponent("geosite-netflix.srs"))
+        try Data().write(to: geoDir.appendingPathComponent("geosite-telegram.srs"))
+
+        let manager = RuleSetManager()
+        let rules = RoutingRules(
+            routingMode: .rule,
+            domains: [],
+            geoRules: ["geosite:netflix", "geosite:telegram"],
+            processes: []
+        )
+        let resolved = await manager.resolveRuleSets(rules: rules, dataDir: tempDir, now: Date())
+        #expect(resolved.readyPaths.isEmpty)
+        #expect(resolved.staleTags.isEmpty)
+        #expect(resolved.missingRequired == ["geosite-netflix"])
+        #expect(Set(resolved.missingOptional) == ["geosite-category-ads-all", "geosite-telegram"])
+    }
 }

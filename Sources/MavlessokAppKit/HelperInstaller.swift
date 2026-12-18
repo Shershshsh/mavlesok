@@ -444,9 +444,13 @@ public enum HelperInstaller: Sendable {
         let executableDestinations = copyPairs.filter(\.isExecutable).map(\.destination)
         let dataDestinations = copyPairs.filter { !$0.isExecutable }.map(\.destination) + [installPaths.launchDaemonPlistPath]
 
+        let quotedTarget = shellQuote(installPaths.launchdServiceTarget)
+        let waitForBootoutLoop = "/bin/launchctl print \(quotedTarget) >/dev/null 2>&1 && { i=0; while /bin/launchctl print \(quotedTarget) >/dev/null 2>&1 && [ \"$i\" -lt 30 ]; do /bin/sleep 0.1; i=$((i + 1)); done; } || true"
+
         var lines: [String] = [
             "set -eu",
             "/bin/launchctl bootout \(shellQuote(installPaths.launchdServiceTarget)) >/dev/null 2>&1 || true",
+            waitForBootoutLoop,
             "/bin/rm -f \(shellQuote(installPaths.socketPath))",
             "/bin/mkdir -p " + directoriesToCreate.map(shellQuote).joined(separator: " "),
             "/usr/sbin/chown root:wheel " + directoriesToChown.map(shellQuote).joined(separator: " ")
@@ -505,9 +509,13 @@ public enum HelperInstaller: Sendable {
             installPaths.logsDirectory
         ])
 
+        let quotedTarget = shellQuote(installPaths.launchdServiceTarget)
+        let waitForBootoutLoop = "/bin/launchctl print \(quotedTarget) >/dev/null 2>&1 && { i=0; while /bin/launchctl print \(quotedTarget) >/dev/null 2>&1 && [ \"$i\" -lt 30 ]; do /bin/sleep 0.1; i=$((i + 1)); done; } || true"
+
         let lines = [
             "set -eu",
             "/bin/launchctl bootout \(shellQuote(installPaths.launchdServiceTarget)) >/dev/null 2>&1 || true",
+            waitForBootoutLoop,
             "/bin/rm -rf " + pathsToRemove.map(shellQuote).joined(separator: " ")
         ]
         return lines.joined(separator: "\n") + "\n"

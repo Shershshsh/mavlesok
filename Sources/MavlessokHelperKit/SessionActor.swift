@@ -422,26 +422,26 @@ public actor SessionActor {
             return IPCCommandResult(ok: false, status: status, message: "Helper is shutting down.")
         }
 
-        if operational {
-            if !replace {
-                return IPCCommandResult(ok: false, status: status, message: "Session is already active.")
-            }
-
+        if operational || status.phase == .starting {
+            let validated: RoutingRules
             do {
-                let validated = try rules.validated()
+                validated = try rules.validated()
                 _ = try ProfileParser.parse(url)
-                if activeURL == url,
-                   activeRules == validated,
-                   activeDataDir == dataDir,
-                   status.phase == .ready,
-                   let sessionEpoch = activeSessionEpoch,
-                   isEpochCurrent(sessionEpoch)
-                {
-                    cancelPendingRulesState()
-                    return IPCCommandResult(ok: true, status: status, message: nil)
-                }
             } catch {
                 return IPCCommandResult(ok: false, status: status, message: error.localizedDescription)
+            }
+
+            if operational,
+               replace,
+               activeURL == url,
+               activeRules == validated,
+               activeDataDir == dataDir,
+               status.phase == .ready,
+               let sessionEpoch = activeSessionEpoch,
+               isEpochCurrent(sessionEpoch)
+            {
+                cancelPendingRulesState()
+                return IPCCommandResult(ok: true, status: status, message: nil)
             }
         }
 
@@ -609,7 +609,12 @@ public actor SessionActor {
                 validated = try rules.validated()
                 _ = try ProfileParser.parse(url)
             } catch {
-                restartTickLoopForCurrentEpoch()
+                activeSessionEpoch = attemptEpoch
+                if let activeSessionID {
+                    startTimersForActiveSession(sessionID: activeSessionID, sessionEpoch: attemptEpoch)
+                } else {
+                    restartTickLoopForCurrentEpoch()
+                }
                 return IPCCommandResult(ok: false, status: status, message: error.localizedDescription)
             }
 
@@ -815,7 +820,17 @@ public actor SessionActor {
 
     private func performResetNetwork() async -> IPCCommandResult {
         cancelPendingRulesState()
-        if let error = await performCleanup(origin: .explicitStop(resetDNS: true)) {
+        var error = await performCleanup(origin: .explicitStop(resetDNS: true))
+        if error != nil, hasPendingDNSRestoreFailure {
+            let quarantined = await network.recoverCorruptJournalIfPresent()
+            if quarantined {
+                error = await performCleanup(origin: .explicitStop(resetDNS: true))
+            }
+        }
+        if error == nil {
+            await network.clearOrphanedTunDNSIfJournalEmpty(dnsIP: configuration.tunDNSIP)
+        }
+        if let error {
             return IPCCommandResult(ok: false, status: status, message: error)
         }
         return IPCCommandResult(ok: true, status: status, message: nil)
@@ -831,6 +846,12 @@ public actor SessionActor {
         retried = false
         failedProbes = 0
         probeAt = currentNow
+
+        if let coreKind = activeProfile?.core {
+            if let _ = try? await network.applyTunDNS(configuration.tunDNSIP, core: coreKind) {
+                appliedDNS = true
+            }
+        }
 
         let eventKind = (reason == .wake) ? "wake" : "route_changed"
         diagnosticBuffer.record(
@@ -1984,7 +2005,7 @@ public actor SessionActor {
         for fileName in [RussiaPackManager.insideFileName, RussiaPackManager.outsideFileName] {
             let srcURL = userDataDir.appendingPathComponent(fileName, isDirectory: false)
             let dstURL = effectiveDir.appendingPathComponent(fileName, isDirectory: false)
-            let staged = try stageEntryIfNewer(
+            let staged = try await stageEntryIfNewer(
                 dirFD: userDirFD,
                 entryName: fileName,
                 srcPath: srcURL.path,
@@ -2049,21 +2070,36 @@ public actor SessionActor {
             includingPropertiesForKeys: nil,
             options: []
         )
+        let singBoxPath = configuration.singBoxBinaryPath
+        let shouldVerifySRS = URL(fileURLWithPath: singBoxPath).lastPathComponent == "sing-box"
+            && FileManager.default.isExecutableFile(atPath: singBoxPath)
+        let validateSRS: (@Sendable (URL) async -> Bool)? = shouldVerifySRS
+            ? { @Sendable candidateURL in
+                await RuleSetManager.verifyCompiledRuleSet(at: candidateURL, singBoxPath: singBoxPath)
+            }
+            : nil
+
         for entryURL in geoEntries where entryURL.pathExtension.lowercased() == "srs" {
             let stem = entryURL.deletingPathExtension().lastPathComponent
             guard let spec = try? RuleSetManager.spec(forTag: stem) else {
                 continue
             }
             let dstURL = cacheGeoDir.appendingPathComponent("\(spec.tag).srs", isDirectory: false)
-            _ = try stageEntryIfNewer(
+            let staged = try await stageEntryIfNewer(
                 dirFD: userGeoFD,
                 entryName: entryURL.lastPathComponent,
                 srcPath: entryURL.path,
                 expectedOwnerUID: expectedOwnerUID,
                 maxBytes: RuleSetManager.maxDownloadBytes,
                 destinationURL: dstURL,
-                validateCandidate: nil
+                validateCandidate: validateSRS
             )
+            if staged == .rejectedValidation {
+                await logger.log(
+                    level: .warn,
+                    message: "Skipped invalid user \(spec.tag).srs while staging cache from read-only data_dir"
+                )
+            }
         }
 
         return effectiveDir
@@ -2082,8 +2118,8 @@ public actor SessionActor {
         expectedOwnerUID: uid_t,
         maxBytes: Int,
         destinationURL: URL,
-        validateCandidate: ((URL) -> Bool)?
-    ) throws -> StageEntryOutcome {
+        validateCandidate: (@Sendable (URL) async -> Bool)?
+    ) async throws -> StageEntryOutcome {
         let srcFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if srcFD < 0 {
             let code = errno
@@ -2125,10 +2161,17 @@ public actor SessionActor {
         if Darwin.lstat(destinationURL.path, &dstStat) == 0,
            (dstStat.st_mode & S_IFMT) == S_IFREG,
            dstStat.st_size > 0,
-           !Self.isModifiedLater(srcStat.st_mtimespec, than: dstStat.st_mtimespec),
-           validateCandidate?(destinationURL) ?? true
+           !Self.isModifiedLater(srcStat.st_mtimespec, than: dstStat.st_mtimespec)
         {
-            return .skippedUpToDateOrAbsent
+            let existingValid: Bool
+            if let validateCandidate {
+                existingValid = await validateCandidate(destinationURL)
+            } else {
+                existingValid = true
+            }
+            if existingValid {
+                return .skippedUpToDateOrAbsent
+            }
         }
 
         guard let payload = try Self.readBoundedBytes(from: srcFD, maxBytes: maxBytes), !payload.isEmpty else {
@@ -2176,8 +2219,11 @@ public actor SessionActor {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
 
-        if let validateCandidate, !validateCandidate(tempURL) {
-            return .rejectedValidation
+        if let validateCandidate {
+            let valid = await validateCandidate(tempURL)
+            if !valid {
+                return .rejectedValidation
+            }
         }
 
         if Darwin.rename(tempURL.path, destinationURL.path) != 0 {

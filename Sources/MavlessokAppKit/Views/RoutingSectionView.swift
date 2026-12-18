@@ -34,6 +34,7 @@ public struct RoutingSectionView: View {
 
     @FocusState private var focusedField: TextInputField?
     @State private var isDomainInputFocused = false
+    @State private var domainFocusRequestID = 0
     @State private var selectedTab: RoutingTab = .domains
     @State private var domainInput = ""
     @State private var geoInput = ""
@@ -234,6 +235,7 @@ public struct RoutingSectionView: View {
                                     lineWidth: 1
                                 )
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -249,14 +251,18 @@ public struct RoutingSectionView: View {
                     placeholder: "youtube.com",
                     text: $domainInput,
                     isFocused: $isDomainInputFocused,
+                    focusRequestID: domainFocusRequestID,
                     onSubmit: submitDomainInput,
                     onMultilinePaste: handleMultilineDomainPaste
                 )
                 .frame(height: 20)
                 .mavlessokInputSurface(isHighlighted: isDomainInputFocused)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    domainFocusRequestID &+= 1
+                }
                 .onChange(of: domainInput) { _, newValue in
                     if Self.shouldAutoSubmitMultilinePaste(newValue) {
-                        domainInput = ""
                         handleMultilineDomainPaste(newValue)
                     }
                 }
@@ -339,6 +345,10 @@ public struct RoutingSectionView: View {
                     .focused($focusedField, equals: .geo)
                     .onSubmit(submitGeoInput)
                     .mavlessokInputSurface(isHighlighted: focusedField == .geo)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        focusedField = .geo
+                    }
 
                 Button("Добавить", action: submitGeoInput)
                     .buttonStyle(MavlessokActionButtonStyle(variant: .secondary))
@@ -383,6 +393,10 @@ public struct RoutingSectionView: View {
                     .focused($focusedField, equals: .process)
                     .onSubmit(submitProcessInput)
                     .mavlessokInputSurface(isHighlighted: focusedField == .process)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        focusedField = .process
+                    }
 
                 Button("Добавить", action: submitProcessInput)
                     .buttonStyle(MavlessokActionButtonStyle(variant: .secondary))
@@ -453,6 +467,7 @@ public struct RoutingSectionView: View {
                                         .font(.system(size: 10, weight: .bold))
                                         .foregroundStyle(MavlessokTheme.Colors.textSecondary)
                                         .padding(4)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .help("Удалить правило")
@@ -563,6 +578,7 @@ internal struct PasteInterceptingTextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
     @Binding var isFocused: Bool
+    var focusRequestID: Int = 0
     let onSubmit: () -> Void
     let onMultilinePaste: (String) -> Void
 
@@ -586,6 +602,16 @@ internal struct PasteInterceptingTextField: NSViewRepresentable {
             nsView.stringValue = text
             if let editor = nsView.currentEditor() {
                 editor.string = text
+            }
+        }
+
+        if context.coordinator.lastHandledFocusRequestID != focusRequestID {
+            context.coordinator.lastHandledFocusRequestID = focusRequestID
+            DispatchQueue.main.async { [weak nsView] in
+                guard let nsView, let window = nsView.window, window.firstResponder !== nsView.currentEditor() else {
+                    return
+                }
+                window.makeFirstResponder(nsView)
             }
         }
     }
@@ -622,6 +648,9 @@ internal struct PasteInterceptingTextField: NSViewRepresentable {
 
     private func configureAppearance(_ field: PasteInterceptingNSTextField) {
         let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        field.isEditable = true
+        field.isSelectable = true
+        field.isEnabled = true
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
@@ -648,6 +677,7 @@ internal struct PasteInterceptingTextField: NSViewRepresentable {
         var parent: PasteInterceptingTextField
         var isDismantled = false
         var lastReportedFocus = false
+        var lastHandledFocusRequestID = 0
 
         init(parent: PasteInterceptingTextField) {
             self.parent = parent
@@ -712,6 +742,10 @@ internal final class PasteInterceptingNSTextField: NSTextField {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         self.cell = PasteInterceptingTextFieldCell(textCell: "")
+        // Custom NSTextFieldCell(textCell:) defaults to static label flags; re-enable editing and selection immediately.
+        self.isEditable = true
+        self.isSelectable = true
+        self.isEnabled = true
     }
 
     @available(*, unavailable)
@@ -764,6 +798,11 @@ private final class PasteInterceptingTextFieldCell: NSTextFieldCell {
         editor.isRichText = false
         editor.importsGraphics = false
         editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.isContinuousSpellCheckingEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
         return editor
     }
 }
@@ -784,10 +823,21 @@ private final class PasteInterceptingFieldEditor: NSTextView {
 
 // MARK: - AppKit Undo/Redo Monitor (Only Active When No Text Input Is Focused)
 
-private struct RoutingUndoRedoMonitor: NSViewRepresentable {
+internal struct RoutingUndoRedoMonitor: NSViewRepresentable {
     let isEnabled: Bool
     let onUndo: () -> Bool
     let onRedo: () -> Bool
+
+    /// Returns `false` for Undo, `true` for Redo, or `nil` when the key event is unrelated.
+    static func undoRedoDirection(for event: NSEvent) -> Bool? {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let chars = event.charactersIgnoringModifiers?.lowercased()
+        let isZKey = (chars == "z") || (event.keyCode == 6 && chars == "я")
+        guard isZKey, flags == .command || flags == [.command, .shift] else {
+            return nil
+        }
+        return flags == [.command, .shift]
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -824,14 +874,9 @@ private struct RoutingUndoRedoMonitor: NSViewRepresentable {
         func installMonitorIfNeeded() {
             guard monitorToken == nil else { return }
             monitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                let chars = event.charactersIgnoringModifiers?.lowercased()
-                let isZKey = (chars == "z") || (event.keyCode == 6 && chars == "я")
-                guard isZKey, flags == .command || flags == [.command, .shift] else {
+                guard let isRedo = RoutingUndoRedoMonitor.undoRedoDirection(for: event) else {
                     return event
                 }
-
-                let isRedo = (flags == [.command, .shift])
                 let eventWindowNumber = event.windowNumber
                 let consumed = MainActor.assumeIsolated {
                     guard let self else { return false }

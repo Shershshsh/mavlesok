@@ -926,4 +926,117 @@ struct ConfigBuilderTests {
             }
         }
     }
+
+    @Test("Round 3: ConfigBuilders omit hy2 none/empty obfs & zero bandwidth, Hysteria1 none obfs, and normalize/omit VLESS flow")
+    func round3ConfigBuilderFlowAndObfsSanitization() throws {
+        // 1. Hy2 with obfs=none (or empty obfsPassword) and 0 up_mbps/down_mbps omits invalid fields in sing-box config.
+        let hy2EmptyObfsPass = ParsedProfile(
+            core: .singBox,
+            scheme: "hy2",
+            server: "hy2.example.com",
+            port: 443,
+            serverPorts: [],
+            isIP: false,
+            serverCIDR: "hy2.example.com",
+            remark: "hy2",
+            protocolSpec: .hysteria2(
+                Hysteria2Config(
+                    password: "secret",
+                    sni: "hy2.example.com",
+                    obfs: "salamander",
+                    obfsPassword: "",
+                    upMbps: 0,
+                    downMbps: 0
+                )
+            )
+        )
+        let hy2Root = try decodeJSONObject(
+            try SingBoxConfigBuilder.build(
+                profile: hy2EmptyObfsPass,
+                rules: RoutingRules.default,
+                attachments: RuleSetAttachments(),
+                runtime: makeRuntimeConfig()
+            )
+        )
+        let hy2Proxy = try #require((hy2Root["outbounds"] as? [[String: Any]])?.first)
+        #expect(hy2Proxy["obfs"] == nil)
+        #expect(hy2Proxy["up_mbps"] == nil)
+        #expect(hy2Proxy["down_mbps"] == nil)
+
+        // 2. Hysteria1 with obfs="none" directly ignores obfs and keeps coerced bandwidth >= 100.
+        let hy1Parsed = try ProfileParser.parse("hysteria://hy1.example.com:443?auth=tok&upmbps=0&downmbps=0&obfs=none")
+        let hy1Root = try decodeJSONObject(
+            try SingBoxConfigBuilder.build(
+                profile: hy1Parsed,
+                rules: RoutingRules.default,
+                attachments: RuleSetAttachments(),
+                runtime: makeRuntimeConfig()
+            )
+        )
+        let hy1Proxy = try #require((hy1Root["outbounds"] as? [[String: Any]])?.first)
+        #expect(hy1Proxy["obfs"] == nil)
+        #expect(hy1Proxy["up_mbps"] as? Int == 100)
+        #expect(hy1Proxy["down_mbps"] as? Int == 100)
+
+        // 3. SingBox VLESS maps xtls-rprx-vision-udp443 -> xtls-rprx-vision with TLS, and omits flow with security=none.
+        let vlessUDP443 = try ProfileParser.parse(
+            "vless://\(validUUID)@vpn.example.com:443?security=tls&type=tcp&flow=xtls-rprx-vision-udp443"
+        )
+        let sbVisionRoot = try decodeJSONObject(
+            try SingBoxConfigBuilder.build(
+                profile: vlessUDP443,
+                rules: RoutingRules.default,
+                attachments: RuleSetAttachments(),
+                runtime: makeRuntimeConfig()
+            )
+        )
+        let sbVisionProxy = try #require((sbVisionRoot["outbounds"] as? [[String: Any]])?.first)
+        #expect(sbVisionProxy["flow"] as? String == "xtls-rprx-vision")
+
+        let vlessPlainSingBox = ParsedProfile(
+            core: .singBox,
+            scheme: "vless",
+            server: "plain.example.com",
+            port: 80,
+            serverPorts: [],
+            isIP: false,
+            serverCIDR: "plain.example.com",
+            remark: "plain",
+            protocolSpec: .vless(
+                VLESSConfig(
+                    uuid: validUUID,
+                    flow: "none",
+                    transportType: "tcp",
+                    security: "none"
+                )
+            )
+        )
+        let sbPlainRoot = try decodeJSONObject(
+            try SingBoxConfigBuilder.build(
+                profile: vlessPlainSingBox,
+                rules: RoutingRules.default,
+                attachments: RuleSetAttachments(),
+                runtime: makeRuntimeConfig()
+            )
+        )
+        let sbPlainProxy = try #require((sbPlainRoot["outbounds"] as? [[String: Any]])?.first)
+        #expect(sbPlainProxy["flow"] == nil)
+
+        // 4. Xray VLESS with security=none and raw flow="none" also omits flow.
+        var vlessPlainXray = vlessPlainSingBox
+        vlessPlainXray.core = .xray
+        let xrayPlainRoot = try decodeJSONObject(
+            try XrayConfigBuilder.build(
+                profile: vlessPlainXray,
+                rules: RoutingRules.default,
+                insideDomains: [],
+                outsideDomains: [],
+                runtime: makeRuntimeConfig(),
+                processRuleSupportedOnDarwin: true
+            )
+        )
+        let xrayProxy = try #require((xrayPlainRoot["outbounds"] as? [[String: Any]])?.first)
+        let xrayUsers = try #require(((xrayProxy["settings"] as? [String: Any])?["vnext"] as? [[String: Any]])?.first?["users"] as? [[String: Any]])
+        #expect(xrayUsers[0]["flow"] == nil)
+    }
 }
